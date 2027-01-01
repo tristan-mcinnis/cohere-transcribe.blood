@@ -1,0 +1,549 @@
+/// CTB1 binary model loader for Cohere Transcribe 2.0 Nano.
+/// Parses the 96-byte header, pre-normalized vocabulary, and 88-byte tensor directory records,
+/// validates every offset/size inside the file, copies `[data_base .. file_len]` in one call into
+/// a single resident GPU buffer, and releases the mapped file.
+namespace ct
+
+priv const CTB1_HEADER_BYTES: u64 = 96
+priv const CTB1_RECORD_BYTES: u64 = 88
+priv const CTB1_NAME_BYTES: u64 = 48
+priv const CTB1_VERSION: u32 = 1u32
+priv const CTB1_EXPECTED_TENSORS: u32 = 786u32
+
+pub struct ModelCfg {
+    pub version: u32
+    pub quant_mode: u32
+    pub d_enc: u32
+    pub enc_layers: u32
+    pub enc_heads: u32
+    pub enc_head_dim: u32
+    pub enc_ff: u32
+    pub enc_conv_k: u32
+    pub d_dec: u32
+    pub dec_layers: u32
+    pub dec_heads: u32
+    pub dec_kv_heads: u32
+    pub dec_head_dim: u32
+    pub dec_ff: u32
+    pub vocab_size: u32
+    pub n_mels: u32
+    pub sub_channels: u32
+    pub rms_norm_eps_bits: u32
+    pub rms_norm_eps: f32
+    pub rope_theta_bits: u32
+    pub rope_theta: f32
+    pub n_tensors: u32
+}
+
+/// GPU byte offsets (relative to `data_base`) for audio preprocessing constants.
+@derive(Copy)
+pub struct AudioWeights {
+    pub mel_fb: u64
+    pub hann: u64
+}
+
+/// Pre-encode Conv2D subsampler weights (all offsets relative to `data_base`).
+pub struct PreWeights {
+    pub c0_w: u64
+    pub c0_b: u64
+    pub c2_w: u64
+    pub c2_b: u64
+    pub c3: Mat
+    pub c5_w: u64
+    pub c5_b: u64
+    pub c6: Mat
+    pub out: Mat
+}
+
+/// One FastConformer encoder layer (29 tensors).
+pub struct EncLayer {
+    pub n1: u64
+    pub f1g: Mat
+    pub f1u: Mat
+    pub f1d: Mat
+    pub na: u64
+    pub q: Mat
+    pub k: Mat
+    pub v: Mat
+    pub qn: u64
+    pub kn: u64
+    pub o: Mat
+    pub nc: u64
+    pub pw1: Mat
+    pub dw_w: u64
+    pub dw_b: u64
+    pub pw2: Mat
+    pub n2: u64
+    pub f2g: Mat
+    pub f2u: Mat
+    pub f2d: Mat
+}
+
+/// One Transformer decoder layer (18 tensors).
+pub struct DecLayer {
+    pub ns: u64
+    pub sq: Mat
+    pub sk: Mat
+    pub sv: Mat
+    pub sqn: u64
+    pub skn: u64
+    pub so: Mat
+    pub nc: u64
+    pub cq: Mat
+    pub ck: Mat
+    pub cv: Mat
+    pub cqn: u64
+    pub ckn: u64
+    pub co: Mat
+    pub nf: u64
+    pub fg: Mat
+    pub fu: Mat
+    pub fd: Mat
+}
+
+/// One parsed tensor directory entry (offset relative to `data_base`).
+pub struct TensorEntry {
+    pub name: str
+    pub dtype: u32
+    pub ndims: u32
+    pub dims: [u32; 4]
+    pub off: u64
+    pub bytes: u64
+}
+
+pub struct Model {
+    pub cfg: ModelCfg
+    pub weights: Buf
+    pub weights_len: u64
+    pub vocab: Vocab
+    pub audio: AudioWeights
+    pub pre: PreWeights
+    pub enc: Vec<EncLayer>
+    pub enc_fn: u64
+    pub proj: Mat
+    pub dec_emb: Mat
+    pub dec: Vec<DecLayer>
+    pub dec_fn: u64
+    pub index: Vec<TensorEntry>
+}
+
+pub fn Model.release(m: Model) needs { GpuSys } { m.weights.release() }
+
+priv fn align8(x: u64) -> u64 { (x + 7) / 8 * 8 }
+priv fn align256(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+priv fn load_u16_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn load_u32_le(b: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(b, at)
+}
+
+priv fn load_u64_le(b: [u8], at: u64) -> u64 {
+    load_u32_le(b, at).to_u64() | (load_u32_le(b, at + 4).to_u64() << 32)
+}
+
+priv fn check_magic(b: [u8]) -> bool {
+    b.len() >= 4 && b[0] == 0x43u8 && b[1] == 0x54u8 && b[2] == 0x42u8 && b[3] == 0x31u8
+}
+
+priv fn parse_header(hdr: [u8], file_len: u64, path: str, mut vocab_bytes_len: u64, mut tensor_dir_offset: u64) -> ModelCfg fails { GpuError } {
+    if file_len < CTB1_HEADER_BYTES || !check_magic(hdr) {
+        fail GpuError { message: "$path is not a CTB1 model file (invalid magic or truncated header)" }
+    }
+    let version = load_u32_le(hdr, 4)
+    let quant_mode = load_u32_le(hdr, 8)
+    let d_enc = load_u32_le(hdr, 12)
+    let enc_layers = load_u32_le(hdr, 16)
+    let enc_heads = load_u32_le(hdr, 20)
+    let enc_head_dim = load_u32_le(hdr, 24)
+    let enc_ff = load_u32_le(hdr, 28)
+    let enc_conv_k = load_u32_le(hdr, 32)
+    let d_dec = load_u32_le(hdr, 36)
+    let dec_layers = load_u32_le(hdr, 40)
+    let dec_heads = load_u32_le(hdr, 44)
+    let dec_kv_heads = load_u32_le(hdr, 48)
+    let dec_head_dim = load_u32_le(hdr, 52)
+    let dec_ff = load_u32_le(hdr, 56)
+    let vocab_size = load_u32_le(hdr, 60)
+    let n_mels = load_u32_le(hdr, 64)
+    let sub_channels = load_u32_le(hdr, 68)
+    let rms_norm_eps_bits = load_u32_le(hdr, 72)
+    let rope_theta_bits = load_u32_le(hdr, 76)
+    let n_tensors = load_u32_le(hdr, 80)
+    let vlen = load_u32_le(hdr, 84).to_u64()
+    let dir_off = load_u64_le(hdr, 88)
+
+    if version != CTB1_VERSION {
+        fail GpuError { message: "$path: unsupported CTB1 version $version (expected $CTB1_VERSION)" }
+    }
+    if quant_mode > 1u32 {
+        fail GpuError { message: "$path: unsupported quant_mode $quant_mode (expected 0 FP16 or 1 Q4_64)" }
+    }
+    if d_enc != 768u32 || enc_layers != 24u32 || enc_heads != 8u32 || enc_head_dim != 96u32 || enc_ff != 2304u32 || enc_conv_k != 9u32 {
+        fail GpuError { message: "$path: unsupported encoder dimensions (d_enc=$d_enc layers=$enc_layers heads=$enc_heads head_dim=$enc_head_dim ff=$enc_ff conv_k=$enc_conv_k)" }
+    }
+    if d_dec != 1024u32 || dec_layers != 4u32 || dec_heads != 8u32 || dec_kv_heads != 4u32 || dec_head_dim != 128u32 || dec_ff != 3072u32 {
+        fail GpuError { message: "$path: unsupported decoder dimensions (d_dec=$d_dec layers=$dec_layers heads=$dec_heads kv_heads=$dec_kv_heads head_dim=$dec_head_dim ff=$dec_ff)" }
+    }
+    if vocab_size != 16384u32 || n_mels != 128u32 || sub_channels != 256u32 {
+        fail GpuError { message: "$path: unsupported model config (vocab=$vocab_size n_mels=$n_mels sub_channels=$sub_channels)" }
+    }
+    if n_tensors != CTB1_EXPECTED_TENSORS {
+        fail GpuError { message: "$path: expected $CTB1_EXPECTED_TENSORS tensors, got $n_tensors" }
+    }
+    if vlen > file_len - CTB1_HEADER_BYTES {
+        fail GpuError { message: "$path: vocab section ($vlen bytes) runs past EOF ($file_len)" }
+    }
+    let min_dir_off = align8(CTB1_HEADER_BYTES + vlen)
+    if dir_off < min_dir_off || dir_off % 8 != 0 || dir_off > file_len {
+        fail GpuError { message: "$path: invalid tensor_dir_offset $dir_off (expected >= $min_dir_off, 8-byte aligned)" }
+    }
+    let dir_bytes = n_tensors.to_u64() * CTB1_RECORD_BYTES
+    if dir_bytes > file_len - dir_off {
+        fail GpuError { message: "$path: tensor directory ($dir_bytes bytes at $dir_off) runs past EOF ($file_len)" }
+    }
+    vocab_bytes_len = vlen
+    tensor_dir_offset = dir_off
+    ModelCfg {
+        version: version,
+        quant_mode: quant_mode,
+        d_enc: d_enc,
+        enc_layers: enc_layers,
+        enc_heads: enc_heads,
+        enc_head_dim: enc_head_dim,
+        enc_ff: enc_ff,
+        enc_conv_k: enc_conv_k,
+        d_dec: d_dec,
+        dec_layers: dec_layers,
+        dec_heads: dec_heads,
+        dec_kv_heads: dec_kv_heads,
+        dec_head_dim: dec_head_dim,
+        dec_ff: dec_ff,
+        vocab_size: vocab_size,
+        n_mels: n_mels,
+        sub_channels: sub_channels,
+        rms_norm_eps_bits: rms_norm_eps_bits,
+        rms_norm_eps: std.f32.from_bits(rms_norm_eps_bits),
+        rope_theta_bits: rope_theta_bits,
+        rope_theta: std.f32.from_bits(rope_theta_bits),
+        n_tensors: n_tensors,
+    }
+}
+
+priv fn parse_vocab(raw: [u8], vocab_size: u32, path: str) -> Vocab fails { GpuError } {
+    let bytes: Vec<u8> = []
+    let starts: Vec<u64> = [0u64]
+    let pos: u64 = 0
+    let total = raw.len()
+    for i in 0u32..vocab_size {
+        if pos + 2 > total {
+            fail GpuError { message: "$path: vocab truncated at token $i" }
+        }
+        let n = load_u16_le(raw, pos).to_u64()
+        pos += 2
+        if n > total - pos {
+            fail GpuError { message: "$path: vocab token $i claims $n bytes, past vocab section end" }
+        }
+        for k in pos..(pos + n) { bytes.push(raw[k]) }
+        starts.push(bytes.len())
+        pos += n
+    }
+    Vocab { bytes: bytes, starts: starts }
+}
+
+priv fn parse_directory(raw: [u8], n_tensors: u32, data_base: u64, file_len: u64, path: str) -> Vec<TensorEntry> fails { GpuError } {
+    let out: Vec<TensorEntry> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0u32..n_tensors {
+        let base = i.to_u64() * CTB1_RECORD_BYTES
+        let name_len: u64 = 0
+        while name_len < CTB1_NAME_BYTES && raw[base + name_len] != 0u8 { name_len += 1 }
+        if name_len == 0 {
+            fail GpuError { message: "$path: tensor record $i has an empty name" }
+        }
+        let name = std.text.from_utf8_slice(raw[base..(base + name_len)]) catch {
+            std.Malformed { .. } => fail GpuError { message: "$path: tensor record $i has non-UTF-8 name" }
+        }
+        if seen.contains(name) {
+            fail GpuError { message: "$path: duplicate tensor '$name'" }
+        }
+        let dtype = load_u32_le(raw, base + 48)
+        let ndims = load_u32_le(raw, base + 52)
+        let d0 = load_u32_le(raw, base + 56)
+        let d1 = load_u32_le(raw, base + 60)
+        let d2 = load_u32_le(raw, base + 64)
+        let d3 = load_u32_le(raw, base + 68)
+        let data_offset = load_u64_le(raw, base + 72)
+        let data_bytes = load_u64_le(raw, base + 80)
+
+        if dtype > DTYPE_Q4 {
+            fail GpuError { message: "$path: tensor '$name' has unknown dtype $dtype" }
+        }
+        if ndims == 0 || ndims > 4 {
+            fail GpuError { message: "$path: tensor '$name' has invalid ndims $ndims" }
+        }
+        if data_offset < data_base || data_offset % 256 != 0 || data_offset > file_len {
+            fail GpuError { message: "$path: tensor '$name' has invalid data_offset $data_offset (data_base=$data_base, file_len=$file_len)" }
+        }
+        if data_bytes > file_len - data_offset {
+            fail GpuError { message: "$path: tensor '$name' data ($data_bytes bytes at $data_offset) runs past EOF ($file_len)" }
+        }
+        seen.insert(name.clone(), out.len())
+        out.push(TensorEntry {
+            name: name,
+            dtype: dtype,
+            ndims: ndims,
+            dims: [d0, d1, d2, d3],
+            off: data_offset - data_base,
+            bytes: data_bytes,
+        })
+    }
+    out
+}
+
+priv fn lookup(index: Vec<TensorEntry>, at: Map<str, u64>, name: str) -> TensorEntry fails { GpuError } {
+    let .Some(i) = at.lookup(name) else { fail GpuError { message: "missing tensor '$name'" } }
+    let e = index[i]
+    TensorEntry { name: e.name.clone(), dtype: e.dtype, ndims: e.ndims, dims: e.dims, off: e.off, bytes: e.bytes }
+}
+
+priv fn req_f32_1d(index: Vec<TensorEntry>, at: Map<str, u64>, name: str, d0: u32) -> u64 fails { GpuError } {
+    let e = lookup(index, at, name)?
+    let want_bytes = d0.to_u64() * 4
+    if e.dtype != DTYPE_F32 || e.ndims != 1 || e.dims[0] != d0 || e.bytes != want_bytes {
+        fail GpuError { message: "tensor '$name': expected F32 [$d0] ($want_bytes bytes), got dtype=${e.dtype} ndims=${e.ndims} dims=[${e.dims[0]}] bytes=${e.bytes}" }
+    }
+    e.off
+}
+
+priv fn req_f32_2d(index: Vec<TensorEntry>, at: Map<str, u64>, name: str, d0: u32, d1: u32) -> u64 fails { GpuError } {
+    let e = lookup(index, at, name)?
+    let want_bytes = d0.to_u64() * d1.to_u64() * 4
+    if e.dtype != DTYPE_F32 || e.ndims != 2 || e.dims[0] != d0 || e.dims[1] != d1 || e.bytes != want_bytes {
+        fail GpuError { message: "tensor '$name': expected F32 [$d0, $d1] ($want_bytes bytes), got dtype=${e.dtype} ndims=${e.ndims} bytes=${e.bytes}" }
+    }
+    e.off
+}
+
+priv fn req_f32_3d(index: Vec<TensorEntry>, at: Map<str, u64>, name: str, d0: u32, d1: u32, d2: u32) -> u64 fails { GpuError } {
+    let e = lookup(index, at, name)?
+    let want_bytes = d0.to_u64() * d1.to_u64() * d2.to_u64() * 4
+    if e.dtype != DTYPE_F32 || e.ndims != 3 || e.dims[0] != d0 || e.dims[1] != d1 || e.dims[2] != d2 || e.bytes != want_bytes {
+        fail GpuError { message: "tensor '$name': expected F32 [$d0, $d1, $d2] ($want_bytes bytes), got dtype=${e.dtype} ndims=${e.ndims} bytes=${e.bytes}" }
+    }
+    e.off
+}
+
+priv fn req_f32_4d(index: Vec<TensorEntry>, at: Map<str, u64>, name: str, d0: u32, d1: u32, d2: u32, d3: u32) -> u64 fails { GpuError } {
+    let e = lookup(index, at, name)?
+    let want_bytes = d0.to_u64() * d1.to_u64() * d2.to_u64() * d3.to_u64() * 4
+    if e.dtype != DTYPE_F32 || e.ndims != 4 || e.dims[0] != d0 || e.dims[1] != d1 || e.dims[2] != d2 || e.dims[3] != d3 || e.bytes != want_bytes {
+        fail GpuError { message: "tensor '$name': expected F32 [$d0, $d1, $d2, $d3] ($want_bytes bytes), got dtype=${e.dtype} ndims=${e.ndims} bytes=${e.bytes}" }
+    }
+    e.off
+}
+
+priv fn req_mat(index: Vec<TensorEntry>, at: Map<str, u64>, w_name: str, b_name: str, n_out: u32, n_in: u32, allow_q4: bool) -> Mat fails { GpuError } {
+    let e = lookup(index, at, w_name)?
+    if e.ndims != 2 || e.dims[0] != n_out || e.dims[1] != n_in {
+        fail GpuError { message: "tensor '$w_name': expected shape [$n_out, $n_in], got ndims=${e.ndims} [${e.dims[0]}, ${e.dims[1]}]" }
+    }
+    let row_bytes: u32 = 0
+    if e.dtype == DTYPE_F16 {
+        row_bytes = n_in * 2
+    } else if e.dtype == DTYPE_Q4 && allow_q4 {
+        if n_in % 64 != 0 {
+            fail GpuError { message: "tensor '$w_name': Q4_64 requires n_in ($n_in) divisible by 64" }
+        }
+        row_bytes = (n_in / 64) * 34
+    } else {
+        fail GpuError { message: "tensor '$w_name': unsupported dtype ${e.dtype} (allow_q4=$allow_q4)" }
+    }
+    let want_bytes = n_out.to_u64() * row_bytes.to_u64()
+    if e.bytes != want_bytes {
+        fail GpuError { message: "tensor '$w_name': expected $want_bytes bytes for dtype ${e.dtype}, got ${e.bytes}" }
+    }
+    let bias: Option<u64> = if b_name == "" { .None } else { .Some(req_f32_1d(index, at, b_name, n_out)?) }
+    Mat { off: e.off, n_in: n_in, n_out: n_out, row_bytes: row_bytes, dtype: e.dtype, bias: bias }
+}
+
+priv fn load_enc_layer(index: Vec<TensorEntry>, at: Map<str, u64>, i: u32, cfg: ModelCfg) -> EncLayer fails { GpuError } {
+    let d = cfg.d_enc
+    let ff = cfg.enc_ff
+    let hd = cfg.enc_head_dim
+    let ck = cfg.enc_conv_k
+    let p = "e.$i"
+    EncLayer {
+        n1: req_f32_1d(index, at, "$p.n1", d)?,
+        f1g: req_mat(index, at, "$p.f1g.w", "$p.f1g.b", ff, d, true)?,
+        f1u: req_mat(index, at, "$p.f1u.w", "$p.f1u.b", ff, d, true)?,
+        f1d: req_mat(index, at, "$p.f1d.w", "$p.f1d.b", d, ff, true)?,
+        na: req_f32_1d(index, at, "$p.na", d)?,
+        q: req_mat(index, at, "$p.q.w", "", d, d, true)?,
+        k: req_mat(index, at, "$p.k.w", "", d, d, true)?,
+        v: req_mat(index, at, "$p.v.w", "", d, d, true)?,
+        qn: req_f32_1d(index, at, "$p.qn", hd)?,
+        kn: req_f32_1d(index, at, "$p.kn", hd)?,
+        o: req_mat(index, at, "$p.o.w", "$p.o.b", d, d, true)?,
+        nc: req_f32_1d(index, at, "$p.nc", d)?,
+        pw1: req_mat(index, at, "$p.pw1.w", "$p.pw1.b", 2 * d, d, true)?,
+        dw_w: req_f32_2d(index, at, "$p.dw.w", d, ck)?,
+        dw_b: req_f32_1d(index, at, "$p.dw.b", d)?,
+        pw2: req_mat(index, at, "$p.pw2.w", "$p.pw2.b", d, d, true)?,
+        n2: req_f32_1d(index, at, "$p.n2", d)?,
+        f2g: req_mat(index, at, "$p.f2g.w", "$p.f2g.b", ff, d, true)?,
+        f2u: req_mat(index, at, "$p.f2u.w", "$p.f2u.b", ff, d, true)?,
+        f2d: req_mat(index, at, "$p.f2d.w", "$p.f2d.b", d, ff, true)?,
+    }
+}
+
+priv fn load_dec_layer(index: Vec<TensorEntry>, at: Map<str, u64>, i: u32, cfg: ModelCfg) -> DecLayer fails { GpuError } {
+    let d = cfg.d_dec
+    let kv = cfg.dec_kv_heads * cfg.dec_head_dim
+    let hd = cfg.dec_head_dim
+    let ff = cfg.dec_ff
+    let p = "d.$i"
+    DecLayer {
+        ns: req_f32_1d(index, at, "$p.ns", d)?,
+        sq: req_mat(index, at, "$p.sq.w", "", d, d, true)?,
+        sk: req_mat(index, at, "$p.sk.w", "", kv, d, true)?,
+        sv: req_mat(index, at, "$p.sv.w", "", kv, d, true)?,
+        sqn: req_f32_1d(index, at, "$p.sqn", hd)?,
+        skn: req_f32_1d(index, at, "$p.skn", hd)?,
+        so: req_mat(index, at, "$p.so.w", "", d, d, true)?,
+        nc: req_f32_1d(index, at, "$p.nc", d)?,
+        cq: req_mat(index, at, "$p.cq.w", "", d, d, true)?,
+        ck: req_mat(index, at, "$p.ck.w", "", d, d, true)?,
+        cv: req_mat(index, at, "$p.cv.w", "", d, d, true)?,
+        cqn: req_f32_1d(index, at, "$p.cqn", hd)?,
+        ckn: req_f32_1d(index, at, "$p.ckn", hd)?,
+        co: req_mat(index, at, "$p.co.w", "", d, d, true)?,
+        nf: req_f32_1d(index, at, "$p.nf", d)?,
+        fg: req_mat(index, at, "$p.fg.w", "", ff, d, true)?,
+        fu: req_mat(index, at, "$p.fu.w", "", ff, d, true)?,
+        fd: req_mat(index, at, "$p.fd.w", "", d, ff, true)?,
+    }
+}
+
+priv fn load_ctb1(g: Gpu, file: Buf, file_len: u64, path: str) -> Model needs { GpuSys } fails { GpuError } {
+    let hdr_len = if file_len < CTB1_HEADER_BYTES { file_len } else { CTB1_HEADER_BYTES }
+    let hdr: Vec<u8> = Vec.filled(hdr_len, 0u8)
+    if hdr_len > 0 { file.read(0, mut hdr)? }
+    let vocab_bytes_len: u64 = 0
+    let tensor_dir_offset: u64 = 0
+    let cfg = parse_header(hdr, file_len, path, mut vocab_bytes_len, mut tensor_dir_offset)?
+
+    let vocab_raw: Vec<u8> = Vec.filled(vocab_bytes_len, 0u8)
+    if vocab_bytes_len > 0 { file.read(CTB1_HEADER_BYTES, mut vocab_raw)? }
+    let vocab = parse_vocab(vocab_raw, cfg.vocab_size, path)?
+
+    let dir_bytes = cfg.n_tensors.to_u64() * CTB1_RECORD_BYTES
+    let dir_raw: Vec<u8> = Vec.filled(dir_bytes, 0u8)
+    file.read(tensor_dir_offset, mut dir_raw)?
+    let data_base = align256(tensor_dir_offset + dir_bytes)
+    if data_base >= file_len {
+        fail GpuError { message: "$path: no tensor payload bytes after data_base $data_base (file_len=$file_len)" }
+    }
+    let index = parse_directory(dir_raw, cfg.n_tensors, data_base, file_len, path)?
+
+    let at: Map<str, u64> = Map.new()
+    for i in 0u64..index.len() { at.insert(index[i].name.clone(), i) }
+
+    let sc = cfg.sub_channels
+    let audio = AudioWeights {
+        mel_fb: req_f32_2d(index, at, "audio.mel_fb", cfg.n_mels, 257u32)?,
+        hann: req_f32_1d(index, at, "audio.hann", 400u32)?,
+    }
+    let pre = PreWeights {
+        c0_w: req_f32_4d(index, at, "pre.c0.w", sc, 1u32, 3u32, 3u32)?,
+        c0_b: req_f32_1d(index, at, "pre.c0.b", sc)?,
+        c2_w: req_f32_3d(index, at, "pre.c2.w", sc, 3u32, 3u32)?,
+        c2_b: req_f32_1d(index, at, "pre.c2.b", sc)?,
+        c3: req_mat(index, at, "pre.c3.w", "pre.c3.b", sc, sc, true)?,
+        c5_w: req_f32_3d(index, at, "pre.c5.w", sc, 3u32, 3u32)?,
+        c5_b: req_f32_1d(index, at, "pre.c5.b", sc)?,
+        c6: req_mat(index, at, "pre.c6.w", "pre.c6.b", sc, sc, true)?,
+        out: req_mat(index, at, "pre.out.w", "pre.out.b", cfg.d_enc, sc * 16u32, true)?,
+    }
+    let enc: Vec<EncLayer> = []
+    for i in 0u32..cfg.enc_layers { enc.push(load_enc_layer(index, at, i, cfg)?) }
+    let enc_fn = req_f32_1d(index, at, "e.fn", cfg.d_enc)?
+    let proj = req_mat(index, at, "proj.w", "", cfg.d_dec, cfg.d_enc, true)?
+    let dec_emb = req_mat(index, at, "d.emb", "", cfg.vocab_size, cfg.d_dec, false)?
+    let dec: Vec<DecLayer> = []
+    for i in 0u32..cfg.dec_layers { dec.push(load_dec_layer(index, at, i, cfg)?) }
+    let dec_fn = req_f32_1d(index, at, "d.fn", cfg.d_dec)?
+
+    let weights_len = file_len - data_base
+    let weights = g.buffer(weights_len)?
+    try {
+        file.copy_to(data_base, weights, 0, weights_len)?
+        g.resident([weights])?
+    } catch {
+        GpuError { message } => {
+            weights.release()
+            fail GpuError { message: message }
+        }
+    }
+
+    Model {
+        cfg: cfg,
+        weights: weights,
+        weights_len: weights_len,
+        vocab: vocab,
+        audio: audio,
+        pre: pre,
+        enc: enc,
+        enc_fn: enc_fn,
+        proj: proj,
+        dec_emb: dec_emb,
+        dec: dec,
+        dec_fn: dec_fn,
+        index: index,
+    }
+}
+
+pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let file = g.map_file(path, mut file_len)?
+    let out = try { load_ctb1(g, file, file_len, path)? } catch {
+        GpuError { message } => {
+            file.release()
+            fail GpuError { message: message }
+        }
+    }
+    file.release()
+    out
+}
+
+/// Human-readable summary printed by `ct info MODEL`.
+pub fn Model.info_text(m: Model) -> str {
+    let c = m.cfg
+    let qname = if c.quant_mode == 0u32 { "fp16" } else { "q4_64" }
+    let s: str = ""
+    s.push("format CTB1 v${c.version}\n")
+    s.push("quant_mode ${c.quant_mode} ($qname)\n")
+    s.push("d_enc ${c.d_enc}\n")
+    s.push("enc_layers ${c.enc_layers}\n")
+    s.push("enc_heads ${c.enc_heads}\n")
+    s.push("enc_head_dim ${c.enc_head_dim}\n")
+    s.push("enc_ff ${c.enc_ff}\n")
+    s.push("enc_conv_k ${c.enc_conv_k}\n")
+    s.push("d_dec ${c.d_dec}\n")
+    s.push("dec_layers ${c.dec_layers}\n")
+    s.push("dec_heads ${c.dec_heads}\n")
+    s.push("dec_kv_heads ${c.dec_kv_heads}\n")
+    s.push("dec_head_dim ${c.dec_head_dim}\n")
+    s.push("dec_ff ${c.dec_ff}\n")
+    s.push("vocab_size ${c.vocab_size}\n")
+    s.push("n_mels ${c.n_mels}\n")
+    s.push("sub_channels ${c.sub_channels}\n")
+    s.push("rms_norm_eps ${std.text.fmt_f32_sci(c.rms_norm_eps, 6)}\n")
+    s.push("rope_theta ${std.text.fmt_f32_sci(c.rope_theta, 4)}\n")
+    s.push("vocab ${m.vocab.len()}\n")
+    s.push("tensors ${m.index.len()}\n")
+    s.push("weights_bytes ${m.weights_len}\n")
+    s
+}

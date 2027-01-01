@@ -1,0 +1,20 @@
+Package {
+    name: "ct"
+    src: "."
+    entry: "ct.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["ct_*"]
+        macos: Link {
+            c_sources: ["metal_bridge.m"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    }
+    batches: [
+        Batch { name: "ct", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

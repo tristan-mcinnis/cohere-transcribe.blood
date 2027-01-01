@@ -1,0 +1,45 @@
+namespace ct
+
+test "bridge compiles every shader and passes the lane check" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let l = Lanes.probe(g)?
+        assert l.xa != l.xb
+        let c = l.consts(true, ACT_SILU)
+        assert c[0] == 1u32 && c[1] == 1u32 && c[2] == l.xa && c[3] == l.xb
+    }
+}
+
+test "buffer copy checks both ranges" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let a = g.buffer(64)?
+        let b = g.buffer(64)?
+        a.write(0, [1u8, 2u8, 3u8, 4u8])?
+        a.copy_to(1, b, 60, 3)?
+        let out: [u8; 4] = [0; 4]
+        b.read(60, mut out)?
+        assert out[0] == 2u8 && out[2] == 4u8 && out[3] == 0u8
+        let bad = try { a.copy_to(62, b, 0, 4)?; "none" } catch { GpuError { message } => message }
+        assert bad.contains("source")
+        let bad2 = try { a.copy_to(0, b, 61, 4)?; "none" } catch { GpuError { message } => message }
+        assert bad2.contains("target")
+        a.release()
+        b.release()
+    }
+}
+
+test "lane check accepts the Apple Silicon layout and rejects a broken one" {
+    let v: Vec<u32> = []
+    for l in 0u32..32u32 {
+        let row = (l % 8) / 2 + 4 * (l / 16)
+        let col = (l % 2) * 2 + ((l / 8) % 2) * 4
+        v.push(row * 8 + col)
+        v.push(row * 8 + col + 1)
+    }
+    let good = lanes_from_map(v) catch { GpuError { .. } => Lanes { xa: 0, xb: 0 } }
+    assert good.xa == 1 && good.xb == 8
+    v[3] = 7
+    let bad = try { let _l = lanes_from_map(v)?; "none" } catch { GpuError { message } => message }
+    assert bad.contains("lane 1")
+}

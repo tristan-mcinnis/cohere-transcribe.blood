@@ -1,0 +1,439 @@
+/// Autoregressive 4-layer Transformer decoder with GQA self-attention (8 Q / 4 KV heads,
+/// QK-RMSNorm + RoPE), MHA cross-attention (8 Q / 8 KV heads, QK-RMSNorm, no RoPE), SwiGLU FFN,
+/// and tied FP16 embedding / LM head.
+namespace ct
+
+pub const DEC_MAX_LEN: u32 = 512u32
+priv const DEC_SELF_CAP: u32 = 512u32
+priv const DEC_CROSS_CAP: u32 = 512u32
+priv const DEC_SELF_THREADS: u32 = 128u32
+priv const DEC_CROSS_THREADS: u32 = 256u32
+priv const DEC_SCALE_ONE_BITS: u32 = 0x3F800000u32 // 1.0f32
+
+priv fn dec_ceil_div(a: u32, b: u32) -> u32 { (a + b - 1u32) / b }
+
+/// Result of greedy decoding one audio chunk.
+pub struct DecodeOut {
+    pub tokens: Vec<u32>
+    pub hit_limit: bool
+    pub gpu_ns: u64
+}
+
+/// Result of `Decoder.decode_with_first_logits` for gate0 parity checks.
+pub struct DecodeDump {
+    pub out: DecodeOut
+    pub logits0: Vec<u8>
+}
+
+pub struct Decoder {
+    pub cfg: ModelCfg
+    // Pipelines
+    priv mm_dec_f16_r1: Pipe
+    priv mm_dec_q4_r1: Pipe
+    priv mm_enc_f16: Pipe
+    priv mm_enc_q4: Pipe
+    priv qk_norm_rope: Pipe
+    priv kv_store_seq: Pipe
+    priv kv_store_1: Pipe
+    priv dec_attn: Pipe
+    priv rmsnorm: Pipe
+    priv add_scaled: Pipe
+    priv swiglu: Pipe
+    priv embed_f16: Pipe
+    priv argmax_f32: Pipe
+    // Reusable FP16 KV caches:
+    // self_k / self_v:  [4 layers][4 kv_heads][512 cap][128] half
+    // cross_k / cross_v: [4 layers][8 kv_heads][512 cap][128] half
+    priv self_k: Buf
+    priv self_v: Buf
+    priv cross_k: Buf
+    priv cross_v: Buf
+    priv self_layer_bytes: u64
+    priv cross_layer_bytes: u64
+    // Scratch buffers
+    priv cross_tmp_k: Buf
+    priv cross_tmp_v: Buf
+    priv h: Buf
+    priv xn: Buf
+    priv q: Buf
+    priv k: Buf
+    priv v: Buf
+    priv attn_out: Buf
+    priv o: Buf
+    priv ff_gate: Buf
+    priv ff_up: Buf
+    pub logits: Buf
+    priv argmax_out: Buf
+}
+
+pub fn Decoder.open(g: Gpu, m: Model, l: Lanes) -> Decoder needs { GpuSys } fails { GpuError } {
+    let c = m.cfg
+    let c_nb = l.consts(false, ACT_NONE)
+
+    let layers = c.dec_layers.to_u64()
+    let heads = c.dec_heads.to_u64()
+    let kv_heads = c.dec_kv_heads.to_u64()
+    let hd = c.dec_head_dim.to_u64()
+    let d = c.d_dec.to_u64()
+    let ff = c.dec_ff.to_u64()
+    let vocab = c.vocab_size.to_u64()
+
+    let self_layer_bytes = kv_heads * DEC_SELF_CAP.to_u64() * hd * 2
+    let cross_layer_bytes = heads * DEC_CROSS_CAP.to_u64() * hd * 2
+
+    let self_k = g.buffer(layers * self_layer_bytes)?
+    let self_v = g.buffer(layers * self_layer_bytes)?
+    let cross_k = g.buffer(layers * cross_layer_bytes)?
+    let cross_v = g.buffer(layers * cross_layer_bytes)?
+
+    let cross_tmp_k = g.buffer(MAX_T3.to_u64() * d * 4)?
+    let cross_tmp_v = g.buffer(MAX_T3.to_u64() * d * 4)?
+    let h = g.buffer(d * 4)?
+    let xn = g.buffer(d * 4)?
+    let q = g.buffer(d * 4)?
+    let k = g.buffer(d * 4)?
+    let v = g.buffer(d * 4)?
+    let attn_out = g.buffer(d * 4)?
+    let o = g.buffer(d * 4)?
+    let ff_gate = g.buffer(ff * 4)?
+    let ff_up = g.buffer(ff * 4)?
+    let logits = g.buffer(vocab * 4)?
+    let argmax_out = g.buffer(8)?
+
+    g.resident([
+        self_k, self_v, cross_k, cross_v,
+        cross_tmp_k, cross_tmp_v,
+        h, xn, q, k, v, attn_out, o,
+        ff_gate, ff_up, logits, argmax_out,
+    ])?
+
+    Decoder {
+        cfg: c,
+        mm_dec_f16_r1: g.pipeline("mm_dec_f16_r1", c_nb)?,
+        mm_dec_q4_r1: g.pipeline("mm_dec_q4_r1", c_nb)?,
+        mm_enc_f16: g.pipeline("mm_enc_f16", c_nb)?,
+        mm_enc_q4: g.pipeline("mm_enc_q4", c_nb)?,
+        qk_norm_rope: g.pipeline("qk_norm_rope", c_nb)?,
+        kv_store_seq: g.pipeline("kv_store_seq", c_nb)?,
+        kv_store_1: g.pipeline("kv_store_1", c_nb)?,
+        dec_attn: g.pipeline("dec_attn", c_nb)?,
+        rmsnorm: g.pipeline("rmsnorm", c_nb)?,
+        add_scaled: g.pipeline("add_scaled", c_nb)?,
+        swiglu: g.pipeline("swiglu", c_nb)?,
+        embed_f16: g.pipeline("embed_f16", c_nb)?,
+        argmax_f32: g.pipeline("argmax_f32", c_nb)?,
+        self_k: self_k,
+        self_v: self_v,
+        cross_k: cross_k,
+        cross_v: cross_v,
+        self_layer_bytes: self_layer_bytes,
+        cross_layer_bytes: cross_layer_bytes,
+        cross_tmp_k: cross_tmp_k,
+        cross_tmp_v: cross_tmp_v,
+        h: h,
+        xn: xn,
+        q: q,
+        k: k,
+        v: v,
+        attn_out: attn_out,
+        o: o,
+        ff_gate: ff_gate,
+        ff_up: ff_up,
+        logits: logits,
+        argmax_out: argmax_out,
+    }
+}
+
+pub fn Decoder.release(dc: Decoder) needs { GpuSys } {
+    dc.mm_dec_f16_r1.release()
+    dc.mm_dec_q4_r1.release()
+    dc.mm_enc_f16.release()
+    dc.mm_enc_q4.release()
+    dc.qk_norm_rope.release()
+    dc.kv_store_seq.release()
+    dc.kv_store_1.release()
+    dc.dec_attn.release()
+    dc.rmsnorm.release()
+    dc.add_scaled.release()
+    dc.swiglu.release()
+    dc.embed_f16.release()
+    dc.argmax_f32.release()
+    dc.self_k.release()
+    dc.self_v.release()
+    dc.cross_k.release()
+    dc.cross_v.release()
+    dc.cross_tmp_k.release()
+    dc.cross_tmp_v.release()
+    dc.h.release()
+    dc.xn.release()
+    dc.q.release()
+    dc.k.release()
+    dc.v.release()
+    dc.attn_out.release()
+    dc.o.release()
+    dc.ff_gate.release()
+    dc.ff_up.release()
+    dc.logits.release()
+    dc.argmax_out.release()
+}
+
+priv fn mm_dec_r1_dispatch(dc: Decoder, e: Enc, m: Model, mat: Mat, x: Buf, y: Buf) needs { GpuSys } fails { GpuError } {
+    let p = if mat.dtype == DTYPE_Q4 {
+        dc.mm_dec_q4_r1
+    } else if mat.dtype == DTYPE_F16 {
+        dc.mm_dec_f16_r1
+    } else {
+        fail GpuError { message: "mm_dec_r1_dispatch: unsupported dtype ${mat.dtype}" }
+    }
+    e.pipe(p)?
+    e.buf(0, m.weights, mat.off)?
+    e.buf(1, x, 0)?
+    e.buf(2, y, 0)?
+    e.params(3, [mat.n_in, mat.n_out, 1u32, mat.row_bytes])?
+    e.buf(4, m.weights, 0)?
+    e.dispatch([dec_ceil_div(mat.n_out, 16u32), 1u32, 1u32], [128u32, 1u32, 1u32])?
+}
+
+priv fn mm_cross_dispatch(dc: Decoder, e: Enc, m: Model, mat: Mat, x: Buf, y: Buf, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let p = if mat.dtype == DTYPE_Q4 {
+        dc.mm_enc_q4
+    } else if mat.dtype == DTYPE_F16 {
+        dc.mm_enc_f16
+    } else {
+        fail GpuError { message: "mm_cross_dispatch: unsupported dtype ${mat.dtype}" }
+    }
+    e.pipe(p)?
+    e.buf(0, m.weights, mat.off)?
+    e.buf(1, x, 0)?
+    e.buf(2, y, 0)?
+    e.params(3, [mat.n_in, mat.n_out, n_rows, mat.row_bytes])?
+    e.buf(4, m.weights, 0)?
+    e.dispatch([dec_ceil_div(mat.n_out, 64u32), dec_ceil_div(n_rows, 64u32), 1u32], [128u32, 1u32, 1u32])?
+}
+
+priv fn dec_rmsnorm(dc: Decoder, e: Enc, m: Model, x: Buf, w_off: u64, y: Buf) needs { GpuSys } fails { GpuError } {
+    e.pipe(dc.rmsnorm)?
+    e.buf(0, x, 0)?
+    e.buf(1, m.weights, w_off)?
+    e.buf(2, y, 0)?
+    e.params(3, [1u32, dc.cfg.d_dec, dc.cfg.rms_norm_eps_bits])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn dec_add_one(dc: Decoder, e: Enc, dst: Buf, src: Buf) needs { GpuSys } fails { GpuError } {
+    let d = dc.cfg.d_dec
+    e.pipe(dc.add_scaled)?
+    e.buf(0, dst, 0)?
+    e.buf(1, src, 0)?
+    e.params(2, [d, DEC_SCALE_ONE_BITS])?
+    e.dispatch([dec_ceil_div(d, 256u32), 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn dec_qk_norm(dc: Decoder, e: Enc, m: Model, x: Buf, w_off: u64, t_total: u32, n_heads: u32, pos: u32, apply_rope: u32) needs { GpuSys } fails { GpuError } {
+    let hd = dc.cfg.dec_head_dim
+    e.pipe(dc.qk_norm_rope)?
+    e.buf(0, x, 0)?
+    e.buf(1, m.weights, w_off)?
+    e.params(2, [t_total, n_heads, hd, pos, apply_rope, dc.cfg.rms_norm_eps_bits, dc.cfg.rope_theta_bits])?
+    e.dispatch([n_heads, t_total, 1u32], [hd, 1u32, 1u32])?
+}
+
+/// Encodes cross-attention K (with QK-norm, no RoPE) and V projections into `cross_k`/`cross_v`
+/// for all 4 decoder layers.
+priv fn Decoder.encode_cross_kv(dc: Decoder, e: Enc, m: Model, enc_proj: Buf, t_enc: u32) needs { GpuSys } fails { GpuError } {
+    let heads = dc.cfg.dec_heads
+    let hd = dc.cfg.dec_head_dim
+    let width = heads * hd
+    for i in 0u64..m.dec.len() {
+        let ly = m.dec[i]
+        let c_off = i * dc.cross_layer_bytes
+        mm_cross_dispatch(dc, e, m, ly.ck, enc_proj, dc.cross_tmp_k, t_enc)?
+        mm_cross_dispatch(dc, e, m, ly.cv, enc_proj, dc.cross_tmp_v, t_enc)?
+        e.barrier()?
+        dec_qk_norm(dc, e, m, dc.cross_tmp_k, ly.ckn, t_enc, heads, 0u32, 0u32)?
+        e.barrier()?
+        e.pipe(dc.kv_store_seq)?
+        e.buf(0, dc.cross_tmp_k, 0)?
+        e.buf(1, dc.cross_tmp_v, 0)?
+        e.buf(2, dc.cross_k, c_off)?
+        e.buf(3, dc.cross_v, c_off)?
+        e.params(4, [heads, hd, DEC_CROSS_CAP, 0u32, t_enc])?
+        e.dispatch([dec_ceil_div(width, 64u32), dec_ceil_div(t_enc, 4u32), 1u32], [64u32, 4u32, 1u32])?
+        e.barrier()?
+    }
+}
+
+/// Encodes one token forward pass through all 4 decoder layers, optionally followed by final
+/// RMSNorm, tied FP16 LM head, and greedy argmax.
+priv fn Decoder.encode_token_step(dc: Decoder, e: Enc, m: Model, tok_id: u32, pos: u32, t_valid: u32, want_logits: bool) needs { GpuSys } fails { GpuError } {
+    let d = dc.cfg.d_dec
+    let heads = dc.cfg.dec_heads
+    let kv_heads = dc.cfg.dec_kv_heads
+    let hd = dc.cfg.dec_head_dim
+    let ff = dc.cfg.dec_ff
+
+    // Token embedding lookup -> h [1024]
+    e.pipe(dc.embed_f16)?
+    e.buf(0, m.weights, m.dec_emb.off)?
+    e.buf(1, dc.h, 0)?
+    e.params(2, [tok_id, d])?
+    e.dispatch([dec_ceil_div(d, 256u32), 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.barrier()?
+
+    for i in 0u64..m.dec.len() {
+        let ly = m.dec[i]
+        let s_off = i * dc.self_layer_bytes
+        let c_off = i * dc.cross_layer_bytes
+
+        // 1. Causal GQA Self-Attention (8 Q / 4 KV heads, QK-RMSNorm + RoPE)
+        dec_rmsnorm(dc, e, m, dc.h, ly.ns, dc.xn)?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.sq, dc.xn, dc.q)?
+        mm_dec_r1_dispatch(dc, e, m, ly.sk, dc.xn, dc.k)?
+        mm_dec_r1_dispatch(dc, e, m, ly.sv, dc.xn, dc.v)?
+        e.barrier()?
+        dec_qk_norm(dc, e, m, dc.q, ly.sqn, 1u32, heads, pos, 1u32)?
+        dec_qk_norm(dc, e, m, dc.k, ly.skn, 1u32, kv_heads, pos, 1u32)?
+        e.barrier()?
+        e.pipe(dc.kv_store_1)?
+        e.buf(0, dc.k, 0)?
+        e.buf(1, dc.v, 0)?
+        e.buf(2, dc.self_k, s_off)?
+        e.buf(3, dc.self_v, s_off)?
+        e.params(4, [kv_heads, hd, DEC_SELF_CAP, pos, 1u32])?
+        e.dispatch([dec_ceil_div(hd, 128u32), kv_heads, 1u32], [128u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(dc.dec_attn)?
+        e.buf(0, dc.q, 0)?
+        e.buf(1, dc.self_k, s_off)?
+        e.buf(2, dc.self_v, s_off)?
+        e.buf(3, dc.attn_out, 0)?
+        e.params(4, [heads, kv_heads, hd, DEC_SELF_CAP, pos + 1u32])?
+        e.dispatch([heads, 1u32, 1u32], [DEC_SELF_THREADS, 1u32, 1u32])?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.so, dc.attn_out, dc.o)?
+        e.barrier()?
+        dec_add_one(dc, e, dc.h, dc.o)?
+        e.barrier()?
+
+        // 2. Cross-Attention (8 Q / 8 KV heads, Q-norm, NO RoPE)
+        dec_rmsnorm(dc, e, m, dc.h, ly.nc, dc.xn)?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.cq, dc.xn, dc.q)?
+        e.barrier()?
+        dec_qk_norm(dc, e, m, dc.q, ly.cqn, 1u32, heads, 0u32, 0u32)?
+        e.barrier()?
+        e.pipe(dc.dec_attn)?
+        e.buf(0, dc.q, 0)?
+        e.buf(1, dc.cross_k, c_off)?
+        e.buf(2, dc.cross_v, c_off)?
+        e.buf(3, dc.attn_out, 0)?
+        e.params(4, [heads, heads, hd, DEC_CROSS_CAP, t_valid])?
+        e.dispatch([heads, 1u32, 1u32], [DEC_CROSS_THREADS, 1u32, 1u32])?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.co, dc.attn_out, dc.o)?
+        e.barrier()?
+        dec_add_one(dc, e, dc.h, dc.o)?
+        e.barrier()?
+
+        // 3. SwiGLU FFN
+        dec_rmsnorm(dc, e, m, dc.h, ly.nf, dc.xn)?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.fg, dc.xn, dc.ff_gate)?
+        mm_dec_r1_dispatch(dc, e, m, ly.fu, dc.xn, dc.ff_up)?
+        e.barrier()?
+        e.pipe(dc.swiglu)?
+        e.buf(0, dc.ff_gate, 0)?
+        e.buf(1, dc.ff_up, 0)?
+        e.buf(2, dc.ff_gate, 0)?
+        e.params(3, [ff])?
+        e.dispatch([dec_ceil_div(ff, 256u32), 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, ly.fd, dc.ff_gate, dc.o)?
+        e.barrier()?
+        dec_add_one(dc, e, dc.h, dc.o)?
+        e.barrier()?
+    }
+
+    if want_logits {
+        dec_rmsnorm(dc, e, m, dc.h, m.dec_fn, dc.xn)?
+        e.barrier()?
+        mm_dec_r1_dispatch(dc, e, m, m.dec_emb, dc.xn, dc.logits)?
+        e.barrier()?
+        e.pipe(dc.argmax_f32)?
+        e.buf(0, dc.logits, 0)?
+        e.buf(1, dc.argmax_out, 0)?
+        e.params(2, [dc.cfg.vocab_size])?
+        e.dispatch([1u32, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+    }
+}
+
+priv fn read_argmax(dc: Decoder) -> u32 needs { GpuSys } fails { GpuError } {
+    let raw: [u8; 8] = [0; 8]
+    dc.argmax_out.read(0, mut raw)?
+    std.bytes.load_u32_le(raw, 0)
+}
+
+priv fn Decoder.decode_impl(dc: Decoder, g: Gpu, m: Model, enc_proj: Buf, t_enc: u32, t_valid: u32, prompt: [u32; 6], max_len: u32, save_logits0: bool, mut logits0: Vec<u8>) -> DecodeOut needs { GpuSys } fails { GpuError } {
+    if t_enc == 0u32 || t_enc > DEC_CROSS_CAP || t_valid > t_enc {
+        fail GpuError { message: "decoder: invalid encoder lengths t_enc=$t_enc t_valid=$t_valid (cap=$DEC_CROSS_CAP)" }
+    }
+    if max_len < 6u32 || max_len > DEC_SELF_CAP {
+        fail GpuError { message: "decoder: invalid max_len=$max_len (expected 6..$DEC_SELF_CAP)" }
+    }
+
+    let gpu_ns: u64 = 0
+
+    // Single CB: precompute cross-KV for all 4 layers + prefill all 6 prompt tokens + first argmax.
+    let e0 = g.begin()?
+    dc.encode_cross_kv(e0, m, enc_proj, t_enc)?
+    for pos in 0u32..6u32 {
+        dc.encode_token_step(e0, m, prompt[pos.to_u64()], pos, t_valid, pos == 5u32)?
+    }
+    e0.submit()?
+    let s0 = e0.wait()?
+    gpu_ns += s0.end_ns - s0.start_ns
+
+    if save_logits0 {
+        let lbytes = dc.cfg.vocab_size.to_u64() * 4
+        let raw: Vec<u8> = Vec.filled(lbytes, 0u8)
+        dc.logits.read(0, mut raw)?
+        logits0 = raw
+    }
+
+    let tokens: Vec<u32> = []
+    let next_tok = read_argmax(dc)?
+    let pos: u32 = 6u32
+    let hit_limit = false
+
+    while next_tok != TOK_EOS {
+        if pos >= max_len {
+            hit_limit = true
+            break
+        }
+        tokens.push(next_tok)
+        let e = g.begin()?
+        dc.encode_token_step(e, m, next_tok, pos, t_valid, true)?
+        e.submit()?
+        let sp = e.wait()?
+        gpu_ns += sp.end_ns - sp.start_ns
+        next_tok = read_argmax(dc)?
+        pos += 1u32
+    }
+
+    DecodeOut { tokens: tokens, hit_limit: hit_limit, gpu_ns: gpu_ns }
+}
+
+/// Runs greedy autoregressive decoding from the 6-token prompt until `TOK_EOS` (3) or `max_len`.
+pub fn Decoder.decode(dc: Decoder, g: Gpu, m: Model, enc_proj: Buf, t_enc: u32, t_valid: u32, prompt: [u32; 6], max_len: u32) -> DecodeOut needs { GpuSys } fails { GpuError } {
+    let unused: Vec<u8> = []
+    dc.decode_impl(g, m, enc_proj, t_enc, t_valid, prompt, max_len, false, mut unused)?
+}
+
+/// Runs greedy decoding and also captures the first-step FP32 logits `[16384]` after the 6-token
+/// prompt (`gate0_run dump`).
+pub fn Decoder.decode_with_first_logits(dc: Decoder, g: Gpu, m: Model, enc_proj: Buf, t_enc: u32, t_valid: u32, prompt: [u32; 6], max_len: u32) -> DecodeDump needs { GpuSys } fails { GpuError } {
+    let logits0: Vec<u8> = []
+    let out = dc.decode_impl(g, m, enc_proj, t_enc, t_valid, prompt, max_len, true, mut logits0)?
+    DecodeDump { out: out, logits0: logits0 }
+}

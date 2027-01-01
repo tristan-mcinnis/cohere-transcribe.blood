@@ -1,0 +1,225 @@
+/// Long-audio quiet-window chunk planner and GPU log-mel spectrogram engine.
+namespace ct
+
+pub const SAMPLE_RATE: u64 = 16000
+/// 35 seconds at 16 kHz: clips at or below this length are transcribed in one piece.
+pub const MAX_CLIP_SAMPLES: u64 = 560000
+/// 30 seconds at 16 kHz: minimum chunk length before searching for a quiet split point.
+pub const MIN_CLIP_SAMPLES: u64 = 480000
+/// 100 ms RMS window at 16 kHz.
+pub const RMS_WIN_SAMPLES: u64 = 1600
+
+pub const MEL_N_FFT: u32 = 512u32
+pub const MEL_N_FREQ: u32 = 257u32
+pub const MEL_WIN_LEN: u32 = 400u32
+pub const MEL_HOP_LEN: u32 = 160u32
+pub const MEL_N_MELS: u32 = 128u32
+pub const MEL_PREEMPH: f32 = 0.97
+
+/// One disjoint audio segment `[start_sample, start_sample + n_samples)` in 16 kHz PCM samples.
+@derive(Copy)
+pub struct AudioChunk {
+    pub start_sample: u64
+    pub n_samples: u64
+}
+
+/// Plans disjoint audio chunks matching Cohere's quiet-window splitter:
+/// - If `total_samples == 0`: returns empty list.
+/// - If `total_samples <= 560000` (35s): returns single chunk `[0, total_samples)`.
+/// - Otherwise repeatedly searches `[idx + 480000, min(idx + 560000, total_samples))` in
+///   1600-sample (100 ms) windows using precomputed `rms[w]` for minimum RMS energy and splits
+///   at that window's start sample.
+pub fn plan_audio_chunks(rms: [f32], total_samples: u64) -> Vec<AudioChunk> {
+    let out: Vec<AudioChunk> = []
+    if total_samples == 0 { return out }
+    if total_samples <= MAX_CLIP_SAMPLES {
+        out.push(AudioChunk { start_sample: 0u64, n_samples: total_samples })
+        return out
+    }
+    let idx: u64 = 0
+    while idx < total_samples {
+        let rem = total_samples - idx
+        if rem <= MAX_CLIP_SAMPLES {
+            out.push(AudioChunk { start_sample: idx, n_samples: rem })
+            break
+        }
+        let lo = idx + MIN_CLIP_SAMPLES
+        let hi_raw = idx + MAX_CLIP_SAMPLES
+        let hi = if hi_raw < total_samples { hi_raw } else { total_samples }
+        let w_lo = lo / RMS_WIN_SAMPLES
+        let w_hi_raw = hi / RMS_WIN_SAMPLES
+        let w_hi = if w_hi_raw < rms.len() { w_hi_raw } else { rms.len() }
+        let split = lo
+        if w_lo < w_hi {
+            let best_w = w_lo
+            let best_rms = rms[w_lo]
+            for w in (w_lo + 1)..w_hi {
+                if rms[w] < best_rms {
+                    best_rms = rms[w]
+                    best_w = w
+                }
+            }
+            split = best_w * RMS_WIN_SAMPLES
+        }
+        out.push(AudioChunk { start_sample: idx, n_samples: split - idx })
+        idx = split
+    }
+    out
+}
+
+/// Normalized log-mel spectrogram for one chunk: FP32 `[t_stft, 128]` in `buf`.
+/// `t_valid` is the number of valid feature frames before padding/tail masking.
+@derive(Copy)
+pub struct MelChunk {
+    pub buf: Buf
+    pub t_stft: u32
+    pub t_valid: u32
+}
+
+pub fn MelChunk.release(mc: MelChunk) needs { GpuSys } { mc.buf.release() }
+
+/// Holds compiled audio preprocessing Metal pipelines from `src/kernels/audio.metal`.
+@derive(Copy)
+pub struct MelEngine {
+    priv stft_power: Pipe
+    priv mel_log: Pipe
+    priv mel_norm: Pipe
+    priv chunk_rms: Pipe
+}
+
+pub fn MelEngine.open(g: Gpu, l: Lanes) -> MelEngine needs { GpuSys } fails { GpuError } {
+    let c = l.consts(false, ACT_NONE)
+    MelEngine {
+        stft_power: g.pipeline("stft_power", c)?,
+        mel_log: g.pipeline("mel_log", c)?,
+        mel_norm: g.pipeline("mel_norm", c)?,
+        chunk_rms: g.pipeline("chunk_rms", c)?,
+    }
+}
+
+pub fn MelEngine.release(eng: MelEngine) needs { GpuSys } {
+    eng.stft_power.release()
+    eng.mel_log.release()
+    eng.mel_norm.release()
+    eng.chunk_rms.release()
+}
+
+/// Parameter words for `chunk_rms` (`RmsParams`): `[total_samples, n_windows, win_size]`.
+priv fn chunk_rms_params(total_samples: u32, n_wins: u32) -> [u32; 3] {
+    [total_samples, n_wins, RMS_WIN_SAMPLES.to_u32()]
+}
+
+/// Parameter words for `stft_power` (`StftParams`): `[pcm_off_samples, n_samples, t_stft]`.
+priv fn stft_power_params(pcm_off_samples: u32, n_samples: u32, t_stft: u32) -> [u32; 3] {
+    [pcm_off_samples, n_samples, t_stft]
+}
+
+/// Parameter words for `mel_log` (`MelLogParams`): `[t_stft, n_mels]`.
+priv fn mel_log_params(t_stft: u32) -> [u32; 2] {
+    [t_stft, MEL_N_MELS]
+}
+
+/// Parameter words for `mel_norm` (`MelNormParams`): `[t_stft, t_valid, n_mels]`.
+priv fn mel_norm_params(t_stft: u32, t_valid: u32) -> [u32; 3] {
+    [t_stft, t_valid, MEL_N_MELS]
+}
+
+/// Computes per-100ms-window RMS values for the entire WAV file on the GPU.
+pub fn MelEngine.compute_rms(eng: MelEngine, g: Gpu, wav: Wav) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let n_wins = (wav.n_samples / RMS_WIN_SAMPLES).to_u32()
+    if n_wins == 0u32 { return [] }
+    let rms_buf = g.buffer(n_wins.to_u64() * 4)?
+    let out = try {
+        let e = g.begin()?
+        e.pipe(eng.chunk_rms)?
+        e.buf(0, wav.buf, wav.data_off)?
+        e.buf(1, rms_buf, 0)?
+        e.params(2, chunk_rms_params(wav.n_samples.to_u32(), n_wins))?
+        e.dispatch([n_wins, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.submit()?
+        let _span = e.wait()?
+        let raw: Vec<u8> = Vec.filled(n_wins.to_u64() * 4, 0u8)
+        rms_buf.read(0, mut raw)?
+        let vals: Vec<f32> = []
+        for i in 0u64..n_wins.to_u64() {
+            vals.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+        }
+        vals
+    } catch {
+        GpuError { message } => {
+            rms_buf.release()
+            fail GpuError { message: message }
+        }
+    }
+    rms_buf.release()
+    out
+}
+
+/// Plans chunks for a WAV file, skipping GPU RMS computation when the file is <= 35 seconds.
+pub fn MelEngine.plan_wav(eng: MelEngine, g: Gpu, wav: Wav) -> Vec<AudioChunk> needs { GpuSys } fails { GpuError } {
+    if wav.n_samples <= MAX_CLIP_SAMPLES {
+        let empty: Vec<f32> = []
+        return plan_audio_chunks(empty, wav.n_samples)
+    }
+    let rms = eng.compute_rms(g, wav)?
+    plan_audio_chunks(rms, wav.n_samples)
+}
+
+/// Computes normalized log-mel spectrogram `[t_stft, 128]` for one `AudioChunk`.
+pub fn MelEngine.compute_mel(eng: MelEngine, g: Gpu, m: Model, wav: Wav, chunk: AudioChunk) -> MelChunk needs { GpuSys } fails { GpuError } {
+    if chunk.n_samples == 0 {
+        fail GpuError { message: "compute_mel: empty audio chunk" }
+    }
+    if chunk.start_sample > wav.n_samples || chunk.n_samples > wav.n_samples - chunk.start_sample {
+        fail GpuError { message: "compute_mel: chunk [${chunk.start_sample}..+${chunk.n_samples}] exceeds wav length ${wav.n_samples}" }
+    }
+    let n_samples = chunk.n_samples.to_u32()
+    let pcm_off_samples = chunk.start_sample.to_u32()
+    let t_stft = (chunk.n_samples / MEL_HOP_LEN.to_u64() + 1).to_u32()
+    let t_valid = if chunk.n_samples >= MEL_HOP_LEN.to_u64() {
+        (chunk.n_samples / MEL_HOP_LEN.to_u64()).to_u32()
+    } else {
+        1u32
+    }
+    let power_buf = g.buffer(t_stft.to_u64() * MEL_N_FREQ.to_u64() * 4)?
+    let mel_buf = try { g.buffer(MEL_N_MELS.to_u64() * t_stft.to_u64() * 4)? } catch {
+        GpuError { message } => {
+            power_buf.release()
+            fail GpuError { message: message }
+        }
+    }
+    try {
+        let e = g.begin()?
+        // 1. Pre-emphasis + center-padded Hann-windowed 512-pt FFT power spectrum [t_stft, 257].
+        e.pipe(eng.stft_power)?
+        e.buf(0, wav.buf, wav.data_off)?
+        e.buf(1, m.weights, m.audio.hann)?
+        e.buf(2, power_buf, 0)?
+        e.params(3, stft_power_params(pcm_off_samples, n_samples, t_stft))?
+        e.dispatch([t_stft, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+        // 2. Mel filterbank dot product + guarded log -> [t_stft, 128].
+        e.pipe(eng.mel_log)?
+        e.buf(0, power_buf, 0)?
+        e.buf(1, m.weights, m.audio.mel_fb)?
+        e.buf(2, mel_buf, 0)?
+        e.params(3, mel_log_params(t_stft))?
+        e.dispatch([t_stft, 1u32, 1u32], [MEL_N_MELS, 1u32, 1u32])?
+        e.barrier()?
+        // 3. Per-feature mean/std normalization over 0..t_valid in-place.
+        e.pipe(eng.mel_norm)?
+        e.buf(0, mel_buf, 0)?
+        e.params(1, mel_norm_params(t_stft, t_valid))?
+        e.dispatch([MEL_N_MELS, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e.submit()?
+        let _span = e.wait()?
+    } catch {
+        GpuError { message } => {
+            power_buf.release()
+            mel_buf.release()
+            fail GpuError { message: message }
+        }
+    }
+    power_buf.release()
+    MelChunk { buf: mel_buf, t_stft: t_stft, t_valid: t_valid }
+}

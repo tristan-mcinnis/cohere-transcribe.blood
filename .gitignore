@@ -1,0 +1,13 @@
+.blood/
+models/
+tests/audio/
+verify-output/
+*.ctb
+*.safetensors
+*.wav
+*.bin
+cohere_transcribe
+gate0_run
+__pycache__/
+*.pyc
+.DS_Store

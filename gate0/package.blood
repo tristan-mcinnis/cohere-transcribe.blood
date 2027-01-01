@@ -1,0 +1,7 @@
+Package {
+    name: "gate0"
+    src: "."
+    entry: "gate0.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "ct", caps: [.Env, .Fs, .Stdio], allow_ffi: true }]
+}

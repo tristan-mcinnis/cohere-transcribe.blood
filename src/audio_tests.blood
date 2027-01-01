@@ -1,0 +1,55 @@
+namespace ct
+
+priv fn flat_rms(n: u64, val: f32) -> Vec<f32> {
+    Vec.filled(n, val)
+}
+
+test "plan_audio_chunks keeps short (<30s) audio as a single chunk" {
+    let total: u64 = 160000 // 10 seconds
+    let rms = flat_rms(total / RMS_WIN_SAMPLES, 0.5f32)
+    let chunks = plan_audio_chunks(rms, total)
+    assert chunks.len() == 1
+    assert chunks[0].start_sample == 0u64 && chunks[0].n_samples == total
+}
+
+test "plan_audio_chunks keeps 32s audio as a single chunk (<= 35s)" {
+    let total: u64 = 512000 // 32 seconds
+    let rms = flat_rms(total / RMS_WIN_SAMPLES, 0.5f32)
+    let chunks = plan_audio_chunks(rms, total)
+    assert chunks.len() == 1
+    assert chunks[0].start_sample == 0u64 && chunks[0].n_samples == total
+}
+
+test "plan_audio_chunks splits 70s audio at quietest 100ms window in [30s, 35s]" {
+    let total: u64 = 1120000 // 70 seconds = 700 windows of 100ms
+    let rms = flat_rms(700u64, 1.0f32)
+    // Quietest point in first search range [300..350) is window 325 (32.5s = 520,000 samples).
+    rms[325] = 0.01f32
+    // Remaining after 520,000 is 600,000 (> 560,000), so second search range is
+    // [520000 + 480000, 520000 + 560000) = [1000000, 1080000) => windows [625..675).
+    // Make window 640 (64.0s = 1,024,000 samples) the quietest.
+    rms[640] = 0.02f32
+    // Put an even quieter dip OUTSIDE the search windows to confirm it is ignored.
+    rms[100] = 0.0001f32
+    rms[500] = 0.0001f32
+
+    let chunks = plan_audio_chunks(rms, total)
+    assert chunks.len() == 3
+    assert chunks[0].start_sample == 0u64 && chunks[0].n_samples == 520000u64
+    assert chunks[1].start_sample == 520000u64 && chunks[1].n_samples == 504000u64
+    assert chunks[2].start_sample == 1024000u64 && chunks[2].n_samples == 96000u64
+
+    // Chunks are disjoint and cover the entire recording.
+    let covered: u64 = 0
+    for c in chunks {
+        assert c.start_sample == covered
+        assert c.n_samples <= MAX_CLIP_SAMPLES
+        covered += c.n_samples
+    }
+    assert covered == total
+}
+
+test "plan_audio_chunks returns empty for 0 samples" {
+    let empty: Vec<f32> = []
+    assert plan_audio_chunks(empty, 0u64).len() == 0
+}

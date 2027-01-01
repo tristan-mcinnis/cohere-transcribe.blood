@@ -1,0 +1,126 @@
+/// Gate 0 parity dump harness for Cohere Transcribe 2.0 Nano.
+///   gate0_run dump MODEL AUDIO.wav OUT_DIR [--lang en] [--mode verbatim]
+/// Writes raw FP32 intermediates for chunk 0 into OUT_DIR:
+///   mel.f32, sub.f32, enc_l0.f32, enc_out.f32, enc_proj.f32, dec_logits0.f32
+/// and tokens.txt (line 1: space-separated token IDs, line 2: decoded text).
+namespace gate0
+
+priv const USAGE: str = "usage: gate0_run dump MODEL AUDIO.wav OUT_DIR [--lang en] [--mode verbatim]"
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ct.GpuError } {
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { .. } => fail ct.GpuError { message: "cannot write $path" }
+    }
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { ct.GpuError } {
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail ct.GpuError { message: "cannot write $path" }
+    }
+}
+
+priv fn run_dump(args: [str]) needs { ct.GpuSys, std.sys.Stdio, std.sys.Fs } fails { ct.GpuError } {
+    if args.len() < 4 { fail ct.GpuError { message: USAGE } }
+    let model_path = args[1]
+    let wav_path = args[2]
+    let out_dir = args[3]
+    let lang: str = "en"
+    let mode: str = "verbatim"
+
+    let i: u64 = 4
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lang" {
+            if i + 1 >= args.len() { fail ct.GpuError { message: "--lang requires a language code" } }
+            i += 1
+            lang = args[i].clone()
+        } else if a == "--mode" {
+            if i + 1 >= args.len() { fail ct.GpuError { message: "--mode requires 'verbatim' or 'clean'" } }
+            i += 1
+            mode = args[i].clone()
+        } else {
+            fail ct.GpuError { message: "unknown option '$a'\n$USAGE" }
+        }
+        i += 1
+    }
+
+    let lang_id = ct.lang_token(lang)?
+    let mode_id = ct.mode_token(mode)?
+    let prompt = ct.build_prompt(lang_id, mode_id)
+
+    let g = ct.Gpu.open()?
+    let l = ct.Lanes.probe(g)?
+    let m = ct.Model.open(g, model_path)?
+    let mel_eng = ct.MelEngine.open(g, l)?
+    let en = ct.Encoder.open(g, m, l)?
+    let dc = ct.Decoder.open(g, m, l)?
+    let wav = ct.Wav.open(g, wav_path)?
+
+    let chunks = mel_eng.plan_wav(g, wav)?
+    if chunks.len() == 0 {
+        wav.release()
+        fail ct.GpuError { message: "$wav_path has zero samples" }
+    }
+    let mc = mel_eng.compute_mel(g, m, wav, chunks[0])?
+    wav.release()
+
+    let mel_bytes = mc.t_valid.to_u64() * ct.MEL_N_MELS.to_u64() * 4
+    let mel_raw: Vec<u8> = Vec.filled(mel_bytes, 0u8)
+    mc.buf.read(0, mut mel_raw)?
+
+    let enc_dump = try { en.run_with_dumps(g, m, mc)? } catch {
+        ct.GpuError { message } => {
+            mc.release()
+            fail ct.GpuError { message: message }
+        }
+    }
+    mc.release()
+
+    let dec_dump = dc.decode_with_first_logits(
+        g, m, enc_dump.out.proj, enc_dump.out.t_enc, enc_dump.out.t_valid, prompt, ct.DEC_MAX_LEN
+    )?
+    let text = m.vocab.decode_tokens(dec_dump.out.tokens)
+
+    write_bytes("$out_dir/mel.f32", mel_raw)?
+    write_bytes("$out_dir/sub.f32", enc_dump.sub)?
+    write_bytes("$out_dir/enc_l0.f32", enc_dump.enc_l0)?
+    write_bytes("$out_dir/enc_out.f32", enc_dump.enc_out)?
+    write_bytes("$out_dir/enc_proj.f32", enc_dump.enc_proj)?
+    write_bytes("$out_dir/dec_logits0.f32", dec_dump.logits0)?
+
+    let tok_line: str = ""
+    for k in 0u64..dec_dump.out.tokens.len() {
+        if k > 0 { tok_line.push(" ") }
+        tok_line.push("${dec_dump.out.tokens[k]}")
+    }
+    write_text("$out_dir/tokens.txt", "$tok_line\n$text\n")?
+
+    std.sys.Stdio.eprintln(
+        "dumped $out_dir: mel=[${mc.t_valid},128] enc=[${enc_dump.out.t_valid},768] proj=[${enc_dump.out.t_valid},1024] tokens=${dec_dump.out.tokens.len()}"
+    )
+
+    dc.release()
+    en.release()
+    mel_eng.release()
+    m.release()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let cmd = if args.len() > 0 { args[0].clone() } else { "" }
+    provide { ct.GpuSys } {
+        try {
+            if cmd == "dump" {
+                run_dump(args)?
+            } else {
+                fail ct.GpuError { message: USAGE }
+            }
+            0u8
+        } catch {
+            ct.GpuError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+        }
+    }
+}

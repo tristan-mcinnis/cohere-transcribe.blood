@@ -1,0 +1,64 @@
+namespace ct
+
+priv fn make_test_vocab(entries: [str]) -> Vocab {
+    let bytes: Vec<u8> = []
+    let starts: Vec<u64> = [0u64]
+    for s in entries {
+        for b in std.bytes.of_str(s) { bytes.push(b) }
+        starts.push(bytes.len())
+    }
+    Vocab { bytes: bytes, starts: starts }
+}
+
+test "language token lookup covers all 15 codes and rejects unknown" {
+    assert (lang_token("auto") catch { GpuError { .. } => 0u32 }) == 21u32
+    assert (lang_token("ar") catch { GpuError { .. } => 0u32 }) == 28u32
+    assert (lang_token("zh") catch { GpuError { .. } => 0u32 }) == 50u32
+    assert (lang_token("nl") catch { GpuError { .. } => 0u32 }) == 60u32
+    assert (lang_token("en") catch { GpuError { .. } => 0u32 }) == 62u32
+    assert (lang_token("fr") catch { GpuError { .. } => 0u32 }) == 69u32
+    assert (lang_token("de") catch { GpuError { .. } => 0u32 }) == 76u32
+    assert (lang_token("el") catch { GpuError { .. } => 0u32 }) == 77u32
+    assert (lang_token("it") catch { GpuError { .. } => 0u32 }) == 97u32
+    assert (lang_token("ja") catch { GpuError { .. } => 0u32 }) == 98u32
+    assert (lang_token("ko") catch { GpuError { .. } => 0u32 }) == 110u32
+    assert (lang_token("pl") catch { GpuError { .. } => 0u32 }) == 148u32
+    assert (lang_token("pt") catch { GpuError { .. } => 0u32 }) == 149u32
+    assert (lang_token("es") catch { GpuError { .. } => 0u32 }) == 169u32
+    assert (lang_token("vi") catch { GpuError { .. } => 0u32 }) == 194u32
+    let err = try { let _id = lang_token("xx")?; "none" } catch { GpuError { message } => message }
+    assert err.contains("unsupported language")
+}
+
+test "mode token lookup and prompt builder" {
+    let verb = mode_token("verbatim") catch { GpuError { .. } => 0u32 }
+    let clean = mode_token("clean") catch { GpuError { .. } => 0u32 }
+    assert verb == 221u32 && clean == 222u32
+    let err = try { let _id = mode_token("raw")?; "none" } catch { GpuError { message } => message }
+    assert err.contains("unsupported transcript mode")
+    let p = build_prompt(62u32, verb)
+    assert p[0] == TOK_START && p[0] == 13764u32
+    assert p[1] == 7u32 && p[2] == 4u32 && p[3] == 5u32
+    assert p[4] == 221u32 && p[5] == 62u32
+    assert TOK_EOS == 3u32
+}
+
+test "decode_tokens concatenates, skips specials, trims ASCII whitespace, preserves UTF-8" {
+    let v = make_test_vocab(["", " Hello", " world", "!", "\t\n ", "你好", "世界"])
+    assert v.len() == 7u64
+    let en = v.decode_tokens([0u32, 1u32, 2u32, 3u32, 4u32, 99u32])
+    assert en == "Hello world!"
+    let zh = v.decode_tokens([4u32, 5u32, 6u32, 4u32])
+    assert zh == "你好世界"
+}
+
+test "join_chunks handles spaces, zh/ja, and auto CJK detection" {
+    assert join_chunks(["  Hello ", "", "   ", "world!  "], "en") == "Hello world!"
+    assert join_chunks(["你好", "  ", "世界"], "zh") == "你好世界"
+    assert join_chunks(["こんにちは", "世界"], "ja") == "こんにちは世界"
+    assert join_chunks(["안녕하세요", "세계"], "ko") == "안녕하세요 세계"
+    assert join_chunks(["  今天天气 ", " 很好。 "], "auto") == "今天天气很好。"
+    assert join_chunks(["  これは ", " テストです "], "auto") == "これはテストです"
+    assert join_chunks(["  Hello ", " world "], "auto") == "Hello world"
+    assert join_chunks(["  ", ""], "en") == ""
+}

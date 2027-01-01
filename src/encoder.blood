@@ -1,0 +1,522 @@
+/// FastConformer audio encoder: Conv2D subsampler (8x downsampling) + 24 Macaron Conformer layers
+/// (0.5*FFN1 -> Bidirectional MHA w/ QK-RMSNorm + RoPE -> ConvModule -> 0.5*FFN2) + Final RMSNorm
+/// + Encoder-Decoder Bridge Projector.
+namespace ct
+
+pub const MAX_T_STFT: u32 = 3504u32
+pub const MAX_T1: u32 = 1752u32
+pub const MAX_T2: u32 = 876u32
+pub const MAX_T3: u32 = 440u32
+
+priv const SCALE_HALF_BITS: u32 = 0x3F000000u32 // 0.5f32
+priv const SCALE_ONE_BITS: u32 = 0x3F800000u32  // 1.0f32
+
+priv fn ceil_div(a: u32, b: u32) -> u32 { (a + b - 1u32) / b }
+
+/// Output of one encoder run: projected features `[t_enc, 1024]` F32 in `proj` (borrowed from
+/// `Encoder` scratch; valid until the next `Encoder.run` / `Encoder.run_with_dumps` call).
+@derive(Copy)
+pub struct EncOut {
+    pub proj: Buf
+    pub t_enc: u32
+    pub t_valid: u32
+    pub gpu_ns: u64
+}
+
+/// Intermediate dumps captured by `Encoder.run_with_dumps` for gate0 layer-by-layer parity checks.
+/// All slices cover `0..t_valid` valid frames.
+pub struct EncDump {
+    pub out: EncOut
+    pub sub: Vec<u8>
+    pub enc_l0: Vec<u8>
+    pub enc_out: Vec<u8>
+    pub enc_proj: Vec<u8>
+}
+
+pub struct Encoder {
+    pub cfg: ModelCfg
+    // Pipelines
+    priv conv2d_stem0: Pipe
+    priv conv2d_dw: Pipe
+    priv conv2d_pw_silu: Pipe
+    priv sub_transpose: Pipe
+    priv conv_glu_mask: Pipe
+    priv conv1d_dw_silu: Pipe
+    priv mm_enc_f16_nb: Pipe
+    priv mm_enc_f16_b: Pipe
+    priv mm_enc_q4_nb: Pipe
+    priv mm_enc_q4_b: Pipe
+    priv qk_norm_rope: Pipe
+    priv enc_attn: Pipe
+    priv rmsnorm: Pipe
+    priv add_scaled: Pipe
+    priv swiglu: Pipe
+    // Subsampler scratch buffers (sized for MAX_T_STFT = 3504, 35s chunk)
+    priv c0_out: Buf
+    priv c2_out: Buf
+    priv c3_out: Buf
+    priv c5_out: Buf
+    priv c6_out: Buf
+    priv sub_flat: Buf
+    // Encoder layer scratch buffers (sized for MAX_T3 = 440)
+    priv h: Buf
+    priv xn: Buf
+    priv ff_gate: Buf
+    priv ff_up: Buf
+    priv q: Buf
+    priv k: Buf
+    priv v: Buf
+    priv attn_out: Buf
+    priv conv_pw1: Buf
+    priv conv_glu: Buf
+    priv conv_dw: Buf
+    pub enc_proj: Buf
+}
+
+pub fn Encoder.open(g: Gpu, m: Model, l: Lanes) -> Encoder needs { GpuSys } fails { GpuError } {
+    let c = m.cfg
+    let c_nb = l.consts(false, ACT_NONE)
+    let c_b = l.consts(true, ACT_NONE)
+
+    let sc = c.sub_channels.to_u64()
+    let d = c.d_enc.to_u64()
+    let ff = c.enc_ff.to_u64()
+    let dd = c.d_dec.to_u64()
+    let t1 = MAX_T1.to_u64()
+    let t2 = MAX_T2.to_u64()
+    let t3 = MAX_T3.to_u64()
+
+    let c0_out = g.buffer(sc * t1 * 64 * 4)?
+    let c2_out = g.buffer(sc * t2 * 32 * 4)?
+    let c3_out = g.buffer(sc * t2 * 32 * 4)?
+    let c5_out = g.buffer(sc * t3 * 16 * 4)?
+    let c6_out = g.buffer(sc * t3 * 16 * 4)?
+    let sub_flat = g.buffer(t3 * sc * 16 * 4)?
+
+    let h = g.buffer(t3 * d * 4)?
+    let xn = g.buffer(t3 * d * 4)?
+    let ff_gate = g.buffer(t3 * ff * 4)?
+    let ff_up = g.buffer(t3 * ff * 4)?
+    let q = g.buffer(t3 * d * 4)?
+    let k = g.buffer(t3 * d * 4)?
+    let v = g.buffer(t3 * d * 4)?
+    let attn_out = g.buffer(t3 * d * 4)?
+    let conv_pw1 = g.buffer(t3 * 2 * d * 4)?
+    let conv_glu = g.buffer(t3 * d * 4)?
+    let conv_dw = g.buffer(t3 * d * 4)?
+    let enc_proj = g.buffer(t3 * dd * 4)?
+
+    g.resident([
+        c0_out, c2_out, c3_out, c5_out, c6_out, sub_flat,
+        h, xn, ff_gate, ff_up, q, k, v, attn_out,
+        conv_pw1, conv_glu, conv_dw, enc_proj,
+    ])?
+
+    Encoder {
+        cfg: c,
+        conv2d_stem0: g.pipeline("conv2d_stem0", c_nb)?,
+        conv2d_dw: g.pipeline("conv2d_dw", c_nb)?,
+        conv2d_pw_silu: g.pipeline("conv2d_pw_silu", c_nb)?,
+        sub_transpose: g.pipeline("sub_transpose", c_nb)?,
+        conv_glu_mask: g.pipeline("conv_glu_mask", c_nb)?,
+        conv1d_dw_silu: g.pipeline("conv1d_dw_silu", c_nb)?,
+        mm_enc_f16_nb: g.pipeline("mm_enc_f16", c_nb)?,
+        mm_enc_f16_b: g.pipeline("mm_enc_f16", c_b)?,
+        mm_enc_q4_nb: g.pipeline("mm_enc_q4", c_nb)?,
+        mm_enc_q4_b: g.pipeline("mm_enc_q4", c_b)?,
+        qk_norm_rope: g.pipeline("qk_norm_rope", c_nb)?,
+        enc_attn: g.pipeline("enc_attn", c_nb)?,
+        rmsnorm: g.pipeline("rmsnorm", c_nb)?,
+        add_scaled: g.pipeline("add_scaled", c_nb)?,
+        swiglu: g.pipeline("swiglu", c_nb)?,
+        c0_out: c0_out,
+        c2_out: c2_out,
+        c3_out: c3_out,
+        c5_out: c5_out,
+        c6_out: c6_out,
+        sub_flat: sub_flat,
+        h: h,
+        xn: xn,
+        ff_gate: ff_gate,
+        ff_up: ff_up,
+        q: q,
+        k: k,
+        v: v,
+        attn_out: attn_out,
+        conv_pw1: conv_pw1,
+        conv_glu: conv_glu,
+        conv_dw: conv_dw,
+        enc_proj: enc_proj,
+    }
+}
+
+pub fn Encoder.release(en: Encoder) needs { GpuSys } {
+    en.conv2d_stem0.release()
+    en.conv2d_dw.release()
+    en.conv2d_pw_silu.release()
+    en.sub_transpose.release()
+    en.conv_glu_mask.release()
+    en.conv1d_dw_silu.release()
+    en.mm_enc_f16_nb.release()
+    en.mm_enc_f16_b.release()
+    en.mm_enc_q4_nb.release()
+    en.mm_enc_q4_b.release()
+    en.qk_norm_rope.release()
+    en.enc_attn.release()
+    en.rmsnorm.release()
+    en.add_scaled.release()
+    en.swiglu.release()
+    en.c0_out.release()
+    en.c2_out.release()
+    en.c3_out.release()
+    en.c5_out.release()
+    en.c6_out.release()
+    en.sub_flat.release()
+    en.h.release()
+    en.xn.release()
+    en.ff_gate.release()
+    en.ff_up.release()
+    en.q.release()
+    en.k.release()
+    en.v.release()
+    en.attn_out.release()
+    en.conv_pw1.release()
+    en.conv_glu.release()
+    en.conv_dw.release()
+    en.enc_proj.release()
+}
+
+/// Dispatches `mm_enc_f16` or `mm_enc_q4` with `FC_BIAS` chosen automatically from `mat.dtype`
+/// and `mat.bias`. Binds `m.weights` at offset 0 as dummy buffer 4 when `mat.bias` is `.None`.
+priv fn mm_enc_dispatch(en: Encoder, e: Enc, m: Model, mat: Mat, x: Buf, y: Buf, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    let has_bias = match mat.bias {
+        .Some(_) => true
+        .None => false
+    }
+    let bias_off = match mat.bias {
+        .Some(off) => off
+        .None => 0u64
+    }
+    let p = if mat.dtype == DTYPE_Q4 {
+        if has_bias { en.mm_enc_q4_b } else { en.mm_enc_q4_nb }
+    } else if mat.dtype == DTYPE_F16 {
+        if has_bias { en.mm_enc_f16_b } else { en.mm_enc_f16_nb }
+    } else {
+        fail GpuError { message: "mm_enc_dispatch: unsupported weight dtype ${mat.dtype}" }
+    }
+    e.pipe(p)?
+    e.buf(0, m.weights, mat.off)?
+    e.buf(1, x, 0)?
+    e.buf(2, y, 0)?
+    e.params(3, [mat.n_in, mat.n_out, n_rows, mat.row_bytes])?
+    e.buf(4, m.weights, bias_off)?
+    e.dispatch([ceil_div(mat.n_out, 64u32), ceil_div(n_rows, 64u32), 1u32], [128u32, 1u32, 1u32])?
+}
+
+priv fn enc_rmsnorm(en: Encoder, e: Enc, m: Model, x: Buf, w_off: u64, y: Buf, n_rows: u32, d_model: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(en.rmsnorm)?
+    e.buf(0, x, 0)?
+    e.buf(1, m.weights, w_off)?
+    e.buf(2, y, 0)?
+    e.params(3, [n_rows, d_model, en.cfg.rms_norm_eps_bits])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn enc_add_scaled(en: Encoder, e: Enc, dst: Buf, src: Buf, n_elems: u32, scale_bits: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(en.add_scaled)?
+    e.buf(0, dst, 0)?
+    e.buf(1, src, 0)?
+    e.params(2, [n_elems, scale_bits])?
+    e.dispatch([ceil_div(n_elems, 256u32), 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn enc_swiglu(en: Encoder, e: Enc, gate: Buf, up: Buf, out: Buf, n_elems: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(en.swiglu)?
+    e.buf(0, gate, 0)?
+    e.buf(1, up, 0)?
+    e.buf(2, out, 0)?
+    e.params(3, [n_elems])?
+    e.dispatch([ceil_div(n_elems, 256u32), 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+priv fn enc_qk_norm_rope(en: Encoder, e: Enc, m: Model, x: Buf, w_off: u64, t_enc: u32) needs { GpuSys } fails { GpuError } {
+    let heads = en.cfg.enc_heads
+    let hd = en.cfg.enc_head_dim
+    e.pipe(en.qk_norm_rope)?
+    e.buf(0, x, 0)?
+    e.buf(1, m.weights, w_off)?
+    e.params(2, [t_enc, heads, hd, 0u32, 1u32, en.cfg.rms_norm_eps_bits, en.cfg.rope_theta_bits])?
+    e.dispatch([heads, t_enc, 1u32], [hd, 1u32, 1u32])?
+}
+
+priv fn sub_len(t: u32) -> u32 {
+    if t == 0u32 { 0u32 } else { (t - 1u32) / 2u32 + 1u32 }
+}
+
+priv fn Encoder.encode_subsampler(en: Encoder, e: Enc, m: Model, mel: MelChunk, t1: u32, t1_v: u32, t2: u32, t2_v: u32, t3: u32, t3_v: u32) needs { GpuSys } fails { GpuError } {
+    let sc = en.cfg.sub_channels
+    let pre = m.pre
+
+    // 1. conv2d_stem0: [t_stft, 128] -> [256, t1, 64] + mask + SiLU
+    e.pipe(en.conv2d_stem0)?
+    e.buf(0, mel.buf, 0)?
+    e.buf(1, m.weights, pre.c0_w)?
+    e.buf(2, m.weights, pre.c0_b)?
+    e.buf(3, en.c0_out, 0)?
+    e.params(4, [1u32, sc, mel.t_stft, en.cfg.n_mels, t1, 64u32, t1_v])?
+    e.dispatch([ceil_div(64u32, 16u32), ceil_div(t1, 8u32), ceil_div(sc, 2u32)], [16u32, 8u32, 2u32])?
+    e.barrier()?
+
+    // 2. conv2d_dw: [256, t1, 64] -> [256, t2, 32] + mask
+    e.pipe(en.conv2d_dw)?
+    e.buf(0, en.c0_out, 0)?
+    e.buf(1, m.weights, pre.c2_w)?
+    e.buf(2, m.weights, pre.c2_b)?
+    e.buf(3, en.c2_out, 0)?
+    e.params(4, [sc, sc, t1, 64u32, t2, 32u32, t2_v])?
+    e.dispatch([ceil_div(32u32, 16u32), ceil_div(t2, 8u32), ceil_div(sc, 2u32)], [16u32, 8u32, 2u32])?
+    e.barrier()?
+
+    // 3. conv2d_pw_silu: [256, t2, 32] -> [256, t2, 32] + mask + SiLU
+    let .Some(c3_b) = pre.c3.bias else { fail GpuError { message: "pre.c3 missing bias" } }
+    e.pipe(en.conv2d_pw_silu)?
+    e.buf(0, en.c2_out, 0)?
+    e.buf(1, m.weights, pre.c3.off)?
+    e.buf(2, m.weights, c3_b)?
+    e.buf(3, en.c3_out, 0)?
+    e.params(4, [sc, sc, t2, 32u32, t2, 32u32, t2_v])?
+    e.dispatch([ceil_div(32u32, 16u32), ceil_div(t2, 8u32), ceil_div(sc, 2u32)], [16u32, 8u32, 2u32])?
+    e.barrier()?
+
+    // 4. conv2d_dw: [256, t2, 32] -> [256, t3, 16] + mask
+    e.pipe(en.conv2d_dw)?
+    e.buf(0, en.c3_out, 0)?
+    e.buf(1, m.weights, pre.c5_w)?
+    e.buf(2, m.weights, pre.c5_b)?
+    e.buf(3, en.c5_out, 0)?
+    e.params(4, [sc, sc, t2, 32u32, t3, 16u32, t3_v])?
+    e.dispatch([ceil_div(16u32, 16u32), ceil_div(t3, 8u32), ceil_div(sc, 2u32)], [16u32, 8u32, 2u32])?
+    e.barrier()?
+
+    // 5. conv2d_pw_silu: [256, t3, 16] -> [256, t3, 16] + mask + SiLU
+    let .Some(c6_b) = pre.c6.bias else { fail GpuError { message: "pre.c6 missing bias" } }
+    e.pipe(en.conv2d_pw_silu)?
+    e.buf(0, en.c5_out, 0)?
+    e.buf(1, m.weights, pre.c6.off)?
+    e.buf(2, m.weights, c6_b)?
+    e.buf(3, en.c6_out, 0)?
+    e.params(4, [sc, sc, t3, 16u32, t3, 16u32, t3_v])?
+    e.dispatch([ceil_div(16u32, 16u32), ceil_div(t3, 8u32), ceil_div(sc, 2u32)], [16u32, 8u32, 2u32])?
+    e.barrier()?
+
+    // 6. sub_transpose: [256, t3, 16] -> [t3, 4096]
+    e.pipe(en.sub_transpose)?
+    e.buf(0, en.c6_out, 0)?
+    e.buf(1, en.sub_flat, 0)?
+    e.params(2, [sc, t3, 16u32])?
+    e.dispatch([ceil_div(sc * 16u32, 64u32), ceil_div(t3, 4u32), 1u32], [64u32, 4u32, 1u32])?
+    e.barrier()?
+
+    // 7. Linear projection: [t3, 4096] -> h [t3, 768]
+    mm_enc_dispatch(en, e, m, pre.out, en.sub_flat, en.h, t3)?
+    e.barrier()?
+}
+
+priv fn Encoder.encode_layer(en: Encoder, e: Enc, m: Model, ly: EncLayer, t_enc: u32, t_valid: u32) needs { GpuSys } fails { GpuError } {
+    let d = en.cfg.d_enc
+    let ff = en.cfg.enc_ff
+    let heads = en.cfg.enc_heads
+    let hd = en.cfg.enc_head_dim
+    let ck = en.cfg.enc_conv_k
+    let td = t_enc * d
+    let tff = t_enc * ff
+
+    // 1. FFN1 (0.5 residual)
+    enc_rmsnorm(en, e, m, en.h, ly.n1, en.xn, t_enc, d)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.f1g, en.xn, en.ff_gate, t_enc)?
+    mm_enc_dispatch(en, e, m, ly.f1u, en.xn, en.ff_up, t_enc)?
+    e.barrier()?
+    enc_swiglu(en, e, en.ff_gate, en.ff_up, en.ff_gate, tff)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.f1d, en.ff_gate, en.attn_out, t_enc)?
+    e.barrier()?
+    enc_add_scaled(en, e, en.h, en.attn_out, td, SCALE_HALF_BITS)?
+    e.barrier()?
+
+    // 2. Bidirectional Self-Attention with QK-RMSNorm + RoPE
+    enc_rmsnorm(en, e, m, en.h, ly.na, en.xn, t_enc, d)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.q, en.xn, en.q, t_enc)?
+    mm_enc_dispatch(en, e, m, ly.k, en.xn, en.k, t_enc)?
+    mm_enc_dispatch(en, e, m, ly.v, en.xn, en.v, t_enc)?
+    e.barrier()?
+    enc_qk_norm_rope(en, e, m, en.q, ly.qn, t_enc)?
+    enc_qk_norm_rope(en, e, m, en.k, ly.kn, t_enc)?
+    e.barrier()?
+    e.pipe(en.enc_attn)?
+    e.buf(0, en.q, 0)?
+    e.buf(1, en.k, 0)?
+    e.buf(2, en.v, 0)?
+    e.buf(3, en.attn_out, 0)?
+    e.params(4, [t_enc, t_valid, heads, hd])?
+    e.dispatch([heads, t_enc, 1u32], [32u32, 1u32, 1u32])?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.o, en.attn_out, en.xn, t_enc)?
+    e.barrier()?
+    enc_add_scaled(en, e, en.h, en.xn, td, SCALE_ONE_BITS)?
+    e.barrier()?
+
+    // 3. Conv Module: RMSNorm -> PW1 -> GLU+mask -> DW1D+BN(folded)+SiLU -> PW2
+    enc_rmsnorm(en, e, m, en.h, ly.nc, en.xn, t_enc, d)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.pw1, en.xn, en.conv_pw1, t_enc)?
+    e.barrier()?
+    e.pipe(en.conv_glu_mask)?
+    e.buf(0, en.conv_pw1, 0)?
+    e.buf(1, en.conv_glu, 0)?
+    e.params(2, [t_enc, t_valid, d])?
+    e.dispatch([ceil_div(d, 64u32), ceil_div(t_enc, 4u32), 1u32], [64u32, 4u32, 1u32])?
+    e.barrier()?
+    e.pipe(en.conv1d_dw_silu)?
+    e.buf(0, en.conv_glu, 0)?
+    e.buf(1, m.weights, ly.dw_w)?
+    e.buf(2, m.weights, ly.dw_b)?
+    e.buf(3, en.conv_dw, 0)?
+    e.params(4, [t_enc, d, ck])?
+    e.dispatch([ceil_div(d, 64u32), ceil_div(t_enc, 4u32), 1u32], [64u32, 4u32, 1u32])?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.pw2, en.conv_dw, en.xn, t_enc)?
+    e.barrier()?
+    enc_add_scaled(en, e, en.h, en.xn, td, SCALE_ONE_BITS)?
+    e.barrier()?
+
+    // 4. FFN2 (0.5 residual)
+    enc_rmsnorm(en, e, m, en.h, ly.n2, en.xn, t_enc, d)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.f2g, en.xn, en.ff_gate, t_enc)?
+    mm_enc_dispatch(en, e, m, ly.f2u, en.xn, en.ff_up, t_enc)?
+    e.barrier()?
+    enc_swiglu(en, e, en.ff_gate, en.ff_up, en.ff_gate, tff)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, ly.f2d, en.ff_gate, en.attn_out, t_enc)?
+    e.barrier()?
+    enc_add_scaled(en, e, en.h, en.attn_out, td, SCALE_HALF_BITS)?
+    e.barrier()?
+}
+
+priv fn validate_mel(mel: MelChunk, mut t1: u32, mut t1_v: u32, mut t2: u32, mut t2_v: u32, mut t3: u32, mut t3_v: u32) fails { GpuError } {
+    if mel.t_stft == 0u32 || mel.t_valid == 0u32 || mel.t_valid > mel.t_stft {
+        fail GpuError { message: "encoder: invalid mel lengths t_stft=${mel.t_stft} t_valid=${mel.t_valid}" }
+    }
+    if mel.t_stft > MAX_T_STFT {
+        fail GpuError { message: "encoder: mel t_stft=${mel.t_stft} exceeds MAX_T_STFT=$MAX_T_STFT" }
+    }
+    t1 = sub_len(mel.t_stft)
+    t1_v = sub_len(mel.t_valid)
+    t2 = sub_len(t1)
+    t2_v = sub_len(t1_v)
+    t3 = sub_len(t2)
+    t3_v = sub_len(t2_v)
+    if t1 > MAX_T1 || t2 > MAX_T2 || t3 > MAX_T3 {
+        fail GpuError { message: "encoder: subsampled lengths ($t1, $t2, $t3) exceed scratch bounds ($MAX_T1, $MAX_T2, $MAX_T3)" }
+    }
+}
+
+/// Runs the full FastConformer encoder in ONE Metal command buffer.
+pub fn Encoder.run(en: Encoder, g: Gpu, m: Model, mel: MelChunk) -> EncOut needs { GpuSys } fails { GpuError } {
+    let t1: u32 = 0u32
+    let t1_v: u32 = 0u32
+    let t2: u32 = 0u32
+    let t2_v: u32 = 0u32
+    let t3: u32 = 0u32
+    let t3_v: u32 = 0u32
+    validate_mel(mel, mut t1, mut t1_v, mut t2, mut t2_v, mut t3, mut t3_v)?
+
+    let e = g.begin()?
+    en.encode_subsampler(e, m, mel, t1, t1_v, t2, t2_v, t3, t3_v)?
+    for i in 0u64..m.enc.len() {
+        en.encode_layer(e, m, m.enc[i], t3, t3_v)?
+    }
+    enc_rmsnorm(en, e, m, en.h, m.enc_fn, en.xn, t3, en.cfg.d_enc)?
+    e.barrier()?
+    mm_enc_dispatch(en, e, m, m.proj, en.xn, en.enc_proj, t3)?
+    e.submit()?
+    let span = e.wait()?
+    EncOut {
+        proj: en.enc_proj,
+        t_enc: t3,
+        t_valid: t3_v,
+        gpu_ns: span.end_ns - span.start_ns,
+    }
+}
+
+priv fn read_buf(b: Buf, bytes: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let out: Vec<u8> = Vec.filled(bytes, 0u8)
+    if bytes > 0 { b.read(0, mut out)? }
+    out
+}
+
+/// Runs the encoder with intermediate readbacks after subsampler, layer 0, final norm, and
+/// encoder-decoder projector (`gate0_run dump`).
+pub fn Encoder.run_with_dumps(en: Encoder, g: Gpu, m: Model, mel: MelChunk) -> EncDump needs { GpuSys } fails { GpuError } {
+    let t1: u32 = 0u32
+    let t1_v: u32 = 0u32
+    let t2: u32 = 0u32
+    let t2_v: u32 = 0u32
+    let t3: u32 = 0u32
+    let t3_v: u32 = 0u32
+    validate_mel(mel, mut t1, mut t1_v, mut t2, mut t2_v, mut t3, mut t3_v)?
+
+    let d_bytes = t3_v.to_u64() * en.cfg.d_enc.to_u64() * 4
+    let proj_bytes = t3_v.to_u64() * en.cfg.d_dec.to_u64() * 4
+    let total_ns: u64 = 0
+
+    // Stage 1: subsampler -> h
+    let e1 = g.begin()?
+    en.encode_subsampler(e1, m, mel, t1, t1_v, t2, t2_v, t3, t3_v)?
+    e1.submit()?
+    let s1 = e1.wait()?
+    total_ns += s1.end_ns - s1.start_ns
+    let sub = read_buf(en.h, d_bytes)?
+
+    // Stage 2: encoder layer 0 -> h
+    let e2 = g.begin()?
+    en.encode_layer(e2, m, m.enc[0], t3, t3_v)?
+    e2.submit()?
+    let s2 = e2.wait()?
+    total_ns += s2.end_ns - s2.start_ns
+    let enc_l0 = read_buf(en.h, d_bytes)?
+
+    // Stage 3: encoder layers 1..23 + final RMSNorm -> xn
+    let e3 = g.begin()?
+    for i in 1u64..m.enc.len() {
+        en.encode_layer(e3, m, m.enc[i], t3, t3_v)?
+    }
+    enc_rmsnorm(en, e3, m, en.h, m.enc_fn, en.xn, t3, en.cfg.d_enc)?
+    e3.submit()?
+    let s3 = e3.wait()?
+    total_ns += s3.end_ns - s3.start_ns
+    let enc_out = read_buf(en.xn, d_bytes)?
+
+    // Stage 4: projector -> enc_proj
+    let e4 = g.begin()?
+    mm_enc_dispatch(en, e4, m, m.proj, en.xn, en.enc_proj, t3)?
+    e4.submit()?
+    let s4 = e4.wait()?
+    total_ns += s4.end_ns - s4.start_ns
+    let enc_proj = read_buf(en.enc_proj, proj_bytes)?
+
+    EncDump {
+        out: EncOut {
+            proj: en.enc_proj,
+            t_enc: t3,
+            t_valid: t3_v,
+            gpu_ns: total_ns,
+        },
+        sub: sub,
+        enc_l0: enc_l0,
+        enc_out: enc_out,
+        enc_proj: enc_proj,
+    }
+}

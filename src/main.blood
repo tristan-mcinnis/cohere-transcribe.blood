@@ -1,0 +1,387 @@
+/// Command-line interface for Cohere Transcribe 2.0 Nano (Blood + Metal).
+///   cohere_transcribe selfcheck
+///   cohere_transcribe info MODEL
+///   cohere_transcribe transcribe MODEL AUDIO.wav [--lang auto|en|zh|...] [--mode verbatim|clean] [--json] [--stats]
+///   cohere_transcribe serve MODEL [--lang auto|en|zh|...] [--mode verbatim|clean]
+namespace ct
+
+priv const USAGE: str = "usage: cohere_transcribe selfcheck | info MODEL | transcribe MODEL AUDIO.wav [--lang auto|en|zh|...] [--mode verbatim|clean] [--json] [--stats] | serve MODEL [--lang auto|en|zh|...] [--mode verbatim|clean]"
+
+priv fn out_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(bytes)? } catch {
+        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
+    }
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    out_bytes(std.bytes.of_str(text))?
+}
+
+priv fn about(path: str, message: str) -> str {
+    if std.text.contains(message, path) { message.clone() } else { "$path: $message" }
+}
+
+priv fn open_model(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
+    try { Model.open(g, path)? } catch {
+        GpuError { message } => fail GpuError { message: about(path, message) }
+    }
+}
+
+priv fn ms3(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 3)
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// JSON-escapes a UTF-8 string (without surrounding quotes).
+priv fn json_escape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 34u8 {
+            // \"
+            out.push(92u8); out.push(34u8)
+        } else if b == 92u8 {
+            // \\
+            out.push(92u8); out.push(92u8)
+        } else if b == 8u8 {
+            // \b
+            out.push(92u8); out.push(98u8)
+        } else if b == 12u8 {
+            // \f
+            out.push(92u8); out.push(102u8)
+        } else if b == 10u8 {
+            // \n
+            out.push(92u8); out.push(110u8)
+        } else if b == 13u8 {
+            // \r
+            out.push(92u8); out.push(114u8)
+        } else if b == 9u8 {
+            // \t
+            out.push(92u8); out.push(116u8)
+        } else if b < 32u8 {
+            // \u00XX
+            out.push(92u8); out.push(117u8); out.push(48u8); out.push(48u8)
+            out.push(hex_digit((b >> 4) & 0x0Fu8))
+            out.push(hex_digit(b & 0x0Fu8))
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn tokens_json(tokens: [u32]) -> str {
+    let s: str = "["
+    for i in 0u64..tokens.len() {
+        if i > 0 { s.push(", ") }
+        s.push("${tokens[i]}")
+    }
+    s.push("]")
+    s
+}
+
+priv struct RunResult {
+    text: str
+    tokens: Vec<u32>
+    chunks: u64
+    audio_s: f64
+    mel_ns: u64
+    encode_ns: u64
+    decode_ns: u64
+    hit_limit: bool
+}
+
+/// Runs chunk planning, mel extraction, encoding, and greedy decoding for one open WAV file.
+/// Releases every temporary `MelChunk` on both success and failure paths.
+priv fn transcribe_wav(g: Gpu, m: Model, mel_eng: MelEngine, en: Encoder, dc: Decoder, wav: Wav, lang: str, mode: str) -> RunResult needs { GpuSys } fails { GpuError } {
+    let lang_id = lang_token(lang)?
+    let mode_id = mode_token(mode)?
+    let prompt = build_prompt(lang_id, mode_id)
+    let audio_s = wav.n_samples.to_f64() / SAMPLE_RATE.to_f64()
+
+    let t_mel0 = std.perf.now_ns()
+    let chunks = mel_eng.plan_wav(g, wav)?
+    let mel_ns = std.perf.now_ns() - t_mel0
+
+    let encode_ns: u64 = 0
+    let decode_ns: u64 = 0
+    let texts: Vec<str> = []
+    let all_tokens: Vec<u32> = []
+    let hit_limit = false
+
+    for ch in chunks {
+        let tm0 = std.perf.now_ns()
+        let mc = mel_eng.compute_mel(g, m, wav, ch)?
+        mel_ns += std.perf.now_ns() - tm0
+
+        let dec_res = try {
+            let te0 = std.perf.now_ns()
+            let enc_out = en.run(g, m, mc)?
+            encode_ns += std.perf.now_ns() - te0
+
+            let td0 = std.perf.now_ns()
+            let d = dc.decode(g, m, enc_out.proj, enc_out.t_enc, enc_out.t_valid, prompt, DEC_MAX_LEN)?
+            decode_ns += std.perf.now_ns() - td0
+            d
+        } catch {
+            GpuError { message } => {
+                mc.release()
+                fail GpuError { message: message }
+            }
+        }
+        mc.release()
+
+        if dec_res.hit_limit { hit_limit = true }
+        texts.push(m.vocab.decode_tokens(dec_res.tokens))
+        for tok in dec_res.tokens { all_tokens.push(tok) }
+    }
+
+    let joined = join_chunks(texts, lang)
+    RunResult {
+        text: joined,
+        tokens: all_tokens,
+        chunks: chunks.len(),
+        audio_s: audio_s,
+        mel_ns: mel_ns,
+        encode_ns: encode_ns,
+        decode_ns: decode_ns,
+        hit_limit: hit_limit,
+    }
+}
+
+priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let lanes = Lanes.probe(g)?
+    std.sys.Stdio.eprintln("shaders ok, lane masks ${lanes.xa} ${lanes.xb}, max buffer ${g.info(0)}")
+}
+
+priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = open_model(g, path)?
+    out(m.info_text())?
+    m.release()
+}
+
+priv fn transcribe(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    if args.len() < 3 { fail GpuError { message: USAGE } }
+    let model_path = args[1]
+    let wav_path = args[2]
+    let lang: str = "auto"
+    let mode: str = "verbatim"
+    let json_mode = false
+    let stats = false
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lang" {
+            if i + 1 >= args.len() { fail GpuError { message: "--lang requires a language code" } }
+            i += 1
+            lang = args[i].clone()
+        } else if a == "--mode" {
+            if i + 1 >= args.len() { fail GpuError { message: "--mode requires 'verbatim' or 'clean'" } }
+            i += 1
+            mode = args[i].clone()
+        } else if a == "--json" {
+            json_mode = true
+        } else if a == "--stats" {
+            stats = true
+        } else {
+            fail GpuError { message: "unknown option '$a'\n$USAGE" }
+        }
+        i += 1
+    }
+    // Validate lang/mode before loading the model.
+    let _ = lang_token(lang)?
+    let _ = mode_token(mode)?
+
+    let t0 = std.perf.now_ns()
+    let g = Gpu.open()?
+    let l = Lanes.probe(g)?
+    let m = open_model(g, model_path)?
+    let mel_eng = MelEngine.open(g, l)?
+    let en = Encoder.open(g, m, l)?
+    let dc = Decoder.open(g, m, l)?
+    let wav = try { Wav.open(g, wav_path)? } catch {
+        GpuError { message } => fail GpuError { message: about(wav_path, message) }
+    }
+    let t1 = std.perf.now_ns()
+
+    let res = try { transcribe_wav(g, m, mel_eng, en, dc, wav, lang, mode)? } catch {
+        GpuError { message } => {
+            wav.release()
+            fail GpuError { message: message }
+        }
+    }
+    wav.release()
+    let t2 = std.perf.now_ns()
+
+    let load_ns = t1 - t0
+    let total_ns = t2 - t0
+    let infer_ns = res.mel_ns + res.encode_ns + res.decode_ns
+    let rtfx = if infer_ns > 0 { res.audio_s / (infer_ns.to_f64() / 1000000000.0) } else { 0.0 }
+
+    if res.hit_limit {
+        std.sys.Stdio.eprintln("warning: decoder hit the $DEC_MAX_LEN-token limit on one or more chunks")
+    }
+
+    if json_mode {
+        let j: str = "{\"text\": \"${json_escape(res.text)}\", "
+        j.push("\"lang\": \"${json_escape(lang)}\", ")
+        j.push("\"mode\": \"${json_escape(mode)}\", ")
+        j.push("\"chunks\": ${res.chunks}, ")
+        j.push("\"tokens\": ${tokens_json(res.tokens)}, ")
+        j.push("\"audio_s\": ${std.text.fmt_f64_fixed(res.audio_s, 3)}, ")
+        j.push("\"load_ms\": ${ms3(load_ns)}, ")
+        j.push("\"mel_ms\": ${ms3(res.mel_ns)}, ")
+        j.push("\"encode_ms\": ${ms3(res.encode_ns)}, ")
+        j.push("\"decode_ms\": ${ms3(res.decode_ns)}, ")
+        j.push("\"total_ms\": ${ms3(total_ns)}, ")
+        j.push("\"rtfx\": ${std.text.fmt_f64_fixed(rtfx, 2)}}\n")
+        out(j)?
+    } else {
+        out("${res.text}\n")?
+    }
+
+    if stats {
+        let total_rtfx = if total_ns > 0 { res.audio_s / (total_ns.to_f64() / 1000000000.0) } else { 0.0 }
+        std.sys.Stdio.eprintln(
+            "audio ${std.text.fmt_f64_fixed(res.audio_s, 2)}s, load ${ms3(load_ns)} ms, mel ${ms3(res.mel_ns)} ms, encode ${ms3(res.encode_ns)} ms, decode ${ms3(res.decode_ns)} ms, total ${ms3(total_ns)} ms, ${res.chunks} chunks, ${res.tokens.len()} tokens, rtfx ${std.text.fmt_f64_fixed(rtfx, 1)}x (total ${std.text.fmt_f64_fixed(total_rtfx, 1)}x)"
+        )
+    }
+
+    dc.release()
+    en.release()
+    mel_eng.release()
+    m.release()
+}
+
+priv fn strip_cr(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == 13u8 { end -= 1 }
+    if end == raw.len() { return s.clone() }
+    std.text.from_utf8_slice(raw.slice(0, end)) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn sanitize_line(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for b in raw {
+        out.push(if b == 10u8 || b == 13u8 { 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Persistent server mode: keeps GPU, model, mel engine, encoder, and decoder resident across
+/// requests. Reads `WAV_PATH`, `WAV_PATH\tLANG`, or `WAV_PATH\tLANG\tMODE` per line on stdin and
+/// replies `ok\t<text>\n` or `err\t<message>\n`.
+priv fn serve(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    if args.len() < 2 { fail GpuError { message: USAGE } }
+    let model_path = args[1]
+    let def_lang: str = "auto"
+    let def_mode: str = "verbatim"
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lang" {
+            if i + 1 >= args.len() { fail GpuError { message: "--lang requires a language code" } }
+            i += 1
+            def_lang = args[i].clone()
+        } else if a == "--mode" {
+            if i + 1 >= args.len() { fail GpuError { message: "--mode requires 'verbatim' or 'clean'" } }
+            i += 1
+            def_mode = args[i].clone()
+        } else {
+            fail GpuError { message: "unknown option '$a'\n$USAGE" }
+        }
+        i += 1
+    }
+    let _ = lang_token(def_lang)?
+    let _ = mode_token(def_mode)?
+
+    let g = Gpu.open()?
+    let l = Lanes.probe(g)?
+    let m = open_model(g, model_path)?
+    let mel_eng = MelEngine.open(g, l)?
+    let en = Encoder.open(g, m, l)?
+    let dc = Decoder.open(g, m, l)?
+
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    out("ready\n")?
+
+    loop {
+        let next = try { input.next_line()? } catch {
+            _ => fail GpuError { message: "stdin: not a readable line" }
+        }
+        let .Some(raw_line) = next else { break }
+        let line = strip_cr(raw_line)
+        let reply: str = ""
+        try {
+            let fields = line.split("\t")
+            if fields.len() == 0 || fields[0].len() == 0 {
+                fail GpuError { message: "empty request line" }
+            }
+            if fields.len() > 3 {
+                fail GpuError { message: "expected WAV_PATH[\\tLANG[\\tMODE]], got ${fields.len()} tab-separated fields" }
+            }
+            let wav_path = fields[0]
+            let req_lang = if fields.len() >= 2 && fields[1].len() > 0 { fields[1].clone() } else { def_lang.clone() }
+            let req_mode = if fields.len() >= 3 && fields[2].len() > 0 { fields[2].clone() } else { def_mode.clone() }
+
+            let _ = lang_token(req_lang)?
+            let _ = mode_token(req_mode)?
+
+            let wav = try { Wav.open(g, wav_path)? } catch {
+                GpuError { message } => fail GpuError { message: about(wav_path, message) }
+            }
+            let res = try { transcribe_wav(g, m, mel_eng, en, dc, wav, req_lang, req_mode)? } catch {
+                GpuError { message } => {
+                    wav.release()
+                    fail GpuError { message: message }
+                }
+            }
+            wav.release()
+            reply = "ok\t${sanitize_line(res.text)}\n"
+        } catch {
+            GpuError { message } => {
+                reply = "err\t${sanitize_line(message)}\n"
+            }
+        }
+        out(reply)?
+    }
+
+    dc.release()
+    en.release()
+    mel_eng.release()
+    m.release()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    provide { GpuSys } {
+        try {
+            match command {
+                "selfcheck" => selfcheck()?
+                "info" => {
+                    if args.len() != 2 { fail GpuError { message: "usage: cohere_transcribe info MODEL" } }
+                    info(args[1])?
+                }
+                "transcribe" => transcribe(args)?
+                "serve" => serve(args)?
+                _ => fail GpuError { message: USAGE }
+            }
+            0u8
+        } catch {
+            GpuError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1u8
+            }
+        }
+    }
+}

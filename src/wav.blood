@@ -1,0 +1,70 @@
+/// Zero-copy WAV input: RIFF chunks are read in order until `fmt ` and `data`.
+/// Only 16-bit PCM, mono, 16 kHz is accepted. The mapped file is the sample buffer.
+namespace ct
+
+priv const FFMPEG: str = "ffmpeg -i INPUT -ar 16000 -ac 1 -c:a pcm_s16le OUTPUT.wav"
+
+/// `buf` is the whole mapped file; 16-bit PCM samples start at byte `data_off`.
+@derive(Copy)
+pub struct Wav { pub buf: Buf, pub data_off: u64, pub n_samples: u64 }
+
+pub fn Wav.release(w: Wav) needs { GpuSys } { w.buf.release() }
+
+priv fn wav_tag(b: [u8], at: u64, want: str) -> bool {
+    for i in 0u64..4 { if b[at + i] != want.byte(i) { return false } }
+    true
+}
+
+priv fn wav_u16_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+
+pub fn Wav.open(g: Gpu, path: str) -> Wav needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    try { parse_wav(buf, file_len, path)? } catch {
+        GpuError { message } => {
+            buf.release()
+            fail GpuError { message: message }
+        }
+    }
+}
+
+priv fn parse_wav(buf: Buf, file_len: u64, path: str) -> Wav needs { GpuSys } fails { GpuError } {
+    let head: Vec<u8> = Vec.filled(if file_len < 12 { file_len } else { 12 }, 0u8)
+    buf.read(0, mut head)?
+    if file_len < 12 || !wav_tag(head, 0, "RIFF") || !wav_tag(head, 8, "WAVE") {
+        fail GpuError { message: "$path is not a RIFF WAVE file. Convert it with: $FFMPEG" }
+    }
+    let have_fmt = false
+    let pos: u64 = 12
+    while pos + 8 <= file_len {
+        let ch: Vec<u8> = Vec.filled(8, 0u8)
+        buf.read(pos, mut ch)?
+        let size = std.bytes.load_u32_le(ch, 4).to_u64()
+        let body = pos + 8
+        if wav_tag(ch, 0, "data") {
+            if !have_fmt { fail GpuError { message: "$path has a data chunk before its fmt chunk" } }
+            if size > file_len - body {
+                fail GpuError { message: "$path: the data chunk claims $size bytes, but only ${file_len - body} follow it" }
+            }
+            return Wav { buf: buf, data_off: body, n_samples: size / 2 }
+        }
+        if size > file_len - body {
+            fail GpuError { message: "$path: chunk at byte $pos claims $size bytes, past the end of the file (no complete data chunk)" }
+        }
+        if wav_tag(ch, 0, "fmt ") {
+            if size < 16 { fail GpuError { message: "$path: fmt chunk is $size bytes" } }
+            let f: Vec<u8> = Vec.filled(16, 0u8)
+            buf.read(body, mut f)?
+            let format = wav_u16_at(f, 0)
+            let channels = wav_u16_at(f, 2)
+            let rate = std.bytes.load_u32_le(f, 4)
+            let bits = wav_u16_at(f, 14)
+            if format != 1 || channels != 1 || rate != 16000 || bits != 16 {
+                fail GpuError { message: "$path is format $format, $channels channels, $rate Hz, $bits bits. Only 16-bit PCM mono 16 kHz is supported. Convert it with: $FFMPEG" }
+            }
+            have_fmt = true
+        }
+        pos = body + size + (size % 2)
+    }
+    fail GpuError { message: "$path has no data chunk" }
+}

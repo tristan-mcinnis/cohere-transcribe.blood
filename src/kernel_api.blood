@@ -1,0 +1,94 @@
+/// Weight references, buffer positions, dtype constants, and simdgroup lane probing.
+namespace ct
+
+/// A buffer plus a byte offset.
+@derive(Copy)
+pub struct At { pub buf: Buf, pub off: u64 }
+
+pub fn At.plus(a: At, bytes: u64) -> At { At { buf: a.buf, off: a.off + bytes } }
+
+pub const DTYPE_F32: u32 = 0u32
+pub const DTYPE_F16: u32 = 1u32
+pub const DTYPE_Q4: u32 = 2u32
+
+pub const ACT_NONE: u32 = 0u32
+pub const ACT_SILU: u32 = 1u32
+
+/// One 2D weight matrix in the weight buffer: y [N, n_out] = x [N, n_in] times its transpose.
+/// `off` and `bias` are byte offsets into the GPU weight buffer.
+@derive(Copy)
+pub struct Mat {
+    pub off: u64
+    pub n_in: u32
+    pub n_out: u32
+    pub row_bytes: u32
+    pub dtype: u32
+    pub bias: Option<u64>
+}
+
+/// Which lanes of a simdgroup share a row of an 8x8 tile: lanes `l`, `l ^ xa`, `l ^ xb`, and
+/// `l ^ xa ^ xb`. Metal leaves this unspecified, so `Lanes.probe` measures it.
+@derive(Copy)
+pub struct Lanes { pub xa: u32, pub xb: u32 }
+
+/// Function constants for a pipeline: `[FC_BIAS, FC_ACT, FC_XA, FC_XB]`.
+pub fn Lanes.consts(l: Lanes, bias: bool, act: u32) -> [u32; 4] {
+    [if bias { 1u32 } else { 0u32 }, act, l.xa, l.xb]
+}
+
+priv fn lane_rc(v: [u32], lane: u32, which: u32) -> u32 { v[(2 * lane + which).to_u64()] }
+
+/// Runs `lane_map` and derives the two XOR masks. Fails with a clear message when each lane does
+/// not hold two neighboring columns of one row, or the four lanes of a row are not an XOR group.
+pub fn Lanes.probe(g: Gpu) -> Lanes needs { GpuSys } fails { GpuError } {
+    let p = g.pipeline("lane_map", [0u32, 0u32, 0u32, 0u32])?
+    let out = g.buffer(256)?
+    let ramp = g.buffer(256)?
+    let bytes: Vec<u8> = []
+    for i in 0u32..64u32 { bytes.push_u32_le(i.to_f32().to_bits()) }
+    ramp.write(0, bytes)?
+    let e = g.begin()?
+    e.pipe(p)?
+    e.buf(0, out, 0)?
+    e.buf(1, ramp, 0)?
+    e.dispatch([1u32, 1u32, 1u32], [32u32, 1u32, 1u32])?
+    e.submit()?
+    let _span = e.wait()?
+    let raw: Vec<u8> = Vec.filled(256, 0u8)
+    out.read(0, mut raw)?
+    p.release()
+    out.release()
+    ramp.release()
+    let v: Vec<u32> = []
+    for i in 0u64..64u64 { v.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).to_u32()) }
+    lanes_from_map(v)?
+}
+
+/// `v[2 * lane + k]` is `row * 8 + col` of the k-th element that `lane` holds.
+pub fn lanes_from_map(v: [u32]) -> Lanes fails { GpuError } {
+    let text: str = ""
+    for l in 0u32..32u32 { text.push(" ${lane_rc(v, l, 0)},${lane_rc(v, l, 1)}") }
+    for l in 0u32..32u32 {
+        let a = lane_rc(v, l, 0)
+        let b = lane_rc(v, l, 1)
+        if a >= 64 || b != a + 1 || a % 2 != 0 {
+            fail GpuError { message: "lane check: lane $l holds $a and $b, expected two neighboring columns of one row. Map:$text" }
+        }
+    }
+    // The other lanes that share lane 0's row.
+    let mates: Vec<u32> = []
+    for l in 1u32..32u32 {
+        if lane_rc(v, l, 0) / 8 == lane_rc(v, 0, 0) / 8 { mates.push(l) }
+    }
+    if mates.len() != 3 { fail GpuError { message: "lane check: ${mates.len() + 1} lanes share row 0, expected 4. Map:$text" } }
+    let xa = mates[0]
+    let xb = mates[1]
+    if mates[2] != (xa ^ xb) { fail GpuError { message: "lane check: row 0 lanes 0, $xa, $xb, ${mates[2]} are not an XOR group. Map:$text" } }
+    for l in 0u32..32u32 {
+        let row = lane_rc(v, l, 0) / 8
+        for m in [xa, xb, xa ^ xb] {
+            if lane_rc(v, l ^ m, 0) / 8 != row { fail GpuError { message: "lane check: lanes $l and ${l ^ m} hold different rows. Map:$text" } }
+        }
+    }
+    Lanes { xa: xa, xb: xb }
+}
