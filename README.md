@@ -28,6 +28,10 @@
   <a href="CONTRIBUTING.md"><b>Contribute</b></a>
 </p>
 
+<p>
+  <img src="assets/preview.jpg" alt="cohere-transcribe.blood preview" width="760">
+</p>
+
 </div>
 
 ---
