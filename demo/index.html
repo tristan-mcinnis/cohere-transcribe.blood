@@ -1,1479 +1,625 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cohere-transcribe.blood — Local Speech-to-Text</title>
+<title>cohere-transcribe.blood</title>
 <style>
+:root {
+  --bg: #f6f6f4; --surface: #ffffff; --text: #1c1c1a; --muted: #6b6b66; --faint: #a3a39d; --line: #e4e3df;
+  --accent: #2f6fde; --live: #dc1f3a; --hl: #fff1b8;
+}
+@media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0a0d13;
-    --surface: #111621;
-    --surface-2: #171e2d;
-    --surface-3: #1e273a;
-    --border: #253047;
-    --border-strong: #344363;
-    --text: #edf2f8;
-    --text-muted: #93a1ba;
-    --text-dim: #66758f;
-    --accent: #dc1f3a;
-    --accent-hover: #f02c48;
-    --accent-soft: rgba(220, 31, 58, 0.16);
-    --accent-glow: rgba(220, 31, 58, 0.38);
-    --ok: #22c55e;
-    --ok-soft: rgba(34, 197, 94, 0.14);
-    --warn: #f59e0b;
-    --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
-    --radius: 12px;
-    --radius-sm: 8px;
+    --bg: #151514; --surface: #1e1e1c; --text: #ececea; --muted: #a3a39d; --faint: #6b6b66; --line: #2e2e2b;
+    --accent: #6b9cf0; --live: #dc1f3a; --hl: #4a4220;
   }
-
-  * { box-sizing: border-box; }
-
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: radial-gradient(1200px 600px at 15% -10%, rgba(220, 31, 58, 0.11), transparent 60%), var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 14px;
-    line-height: 1.5;
-    min-height: 100vh;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  .app {
-    max-width: 980px;
-    margin: 0 auto;
-    padding: 28px 20px 56px;
-  }
-
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-    margin-bottom: 22px;
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .brand-mark {
-    width: 36px;
-    height: 36px;
-    border-radius: 10px;
-    background: linear-gradient(145deg, #ef2b47, #a41227);
-    display: grid;
-    place-items: center;
-    box-shadow: 0 6px 20px var(--accent-glow);
-    flex-shrink: 0;
-  }
-
-  .brand h1 {
-    margin: 0;
-    font-size: 19px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-
-  .brand h1 span { color: var(--accent); }
-
-  .brand-sub {
-    color: var(--text-muted);
-    font-size: 12px;
-    font-family: var(--mono);
-  }
-
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    font-family: var(--mono);
-    color: var(--text-muted);
-  }
-
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--text-dim);
-  }
-
-  .dot.ready { background: var(--ok); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
-  .dot.busy { background: var(--warn); animation: pulse 1s infinite; }
-  .dot.error { background: var(--accent); }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.45; transform: scale(0.85); }
-  }
-
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 18px;
-    margin-bottom: 16px;
-  }
-
-  .controls-bar {
-    display: grid;
-    grid-template-columns: 1.3fr 1fr auto;
-    gap: 14px;
-    align-items: end;
-  }
-
-  @media (max-width: 720px) {
-    .controls-bar { grid-template-columns: 1fr; }
-  }
-
-  .field label {
-    display: block;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-muted);
-    margin-bottom: 6px;
-  }
-
-  select {
-    width: 100%;
-    height: 38px;
-    padding: 0 12px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 13px;
-    outline: none;
-    cursor: pointer;
-    transition: border-color 0.15s;
-  }
-
-  select:hover, select:focus { border-color: var(--accent); }
-
-  .segmented {
-    display: inline-flex;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 3px;
-    height: 38px;
-  }
-
-  .segmented button {
-    border: 0;
-    background: transparent;
-    color: var(--text-muted);
-    padding: 0 14px;
-    border-radius: 6px;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.15s, color 0.15s;
-  }
-
-  .segmented button.active {
-    background: var(--accent);
-    color: #fff;
-  }
-
-  .input-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    margin-bottom: 16px;
-  }
-
-  @media (max-width: 760px) {
-    .input-grid { grid-template-columns: 1fr; }
-  }
-
-  .card-title {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-muted);
-    margin: 0 0 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .mic-box {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .mic-controls {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .btn-record {
-    display: inline-flex;
-    align-items: center;
-    gap: 9px;
-    height: 42px;
-    padding: 0 18px;
-    border-radius: 999px;
-    border: 1px solid transparent;
-    background: var(--accent);
-    color: #fff;
-    font-weight: 600;
-    font-size: 13px;
-    cursor: pointer;
-    transition: background 0.15s, box-shadow 0.15s, transform 0.08s;
-    box-shadow: 0 4px 16px var(--accent-soft);
-  }
-
-  .btn-record:hover { background: var(--accent-hover); }
-  .btn-record:active { transform: scale(0.98); }
-
-  .btn-record.recording {
-    background: #1d2536;
-    border-color: var(--accent);
-    color: #ff6b81;
-    box-shadow: 0 0 0 3px var(--accent-soft);
-  }
-
-  .rec-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: #fff;
-  }
-
-  .btn-record.recording .rec-dot {
-    background: var(--accent);
-    animation: pulse 0.9s infinite;
-  }
-
-  .timer {
-    font-family: var(--mono);
-    font-size: 14px;
-    color: var(--text-muted);
-  }
-
-  canvas#waveform {
-    width: 100%;
-    height: 76px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    display: block;
-  }
-
-  .dropzone {
-    border: 1.5px dashed var(--border-strong);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    min-height: 130px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    padding: 18px;
-    gap: 8px;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s;
-  }
-
-  .dropzone:hover, .dropzone.dragover {
-    border-color: var(--accent);
-    background: rgba(220, 31, 58, 0.07);
-  }
-
-  .dropzone strong { color: var(--text); font-size: 14px; }
-  .dropzone span { color: var(--text-muted); font-size: 12px; }
-
-  .samples-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .sample-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 5px 8px 5px 10px;
-    transition: border-color 0.15s;
-  }
-
-  .sample-chip:hover { border-color: var(--accent); }
-
-  .sample-btn {
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 4px;
-  }
-
-  .lang-tag {
-    font-family: var(--mono);
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    padding: 2px 5px;
-    border-radius: 4px;
-    background: var(--accent-soft);
-    color: #ff7c8f;
-  }
-
-  .play-btn {
-    border: 0;
-    background: var(--surface-3);
-    color: var(--text-muted);
-    width: 24px;
-    height: 24px;
-    border-radius: 6px;
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    transition: color 0.15s, background 0.15s;
-  }
-
-  .play-btn:hover { color: #fff; background: var(--accent); }
-
-  .player-row {
-    margin-top: 12px;
-    display: none;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .player-row.visible { display: flex; }
-
-  .player-row audio {
-    width: 100%;
-    height: 34px;
-    filter: invert(0.92) hue-rotate(180deg);
-  }
-
-  .output-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
-  }
-
-  .btn-secondary {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 32px;
-    padding: 0 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s;
-  }
-
-  .btn-secondary:hover { border-color: var(--accent); background: var(--surface-3); }
-
-  .transcript-box {
-    min-height: 112px;
-    padding: 16px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    font-size: 16px;
-    line-height: 1.65;
-    color: var(--text);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .transcript-box.empty {
-    color: var(--text-dim);
-    font-size: 14px;
-    display: flex;
-    align-items: center;
-  }
-
-  .transcript-box.error {
-    border-color: var(--accent);
-    color: #ff8c9b;
-    font-family: var(--mono);
-    font-size: 13px;
-  }
-
-  .metrics-strip {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 10px;
-    margin-top: 12px;
-  }
-
-  @media (max-width: 600px) {
-    .metrics-strip { grid-template-columns: repeat(2, 1fr); }
-  }
-
-  .metric {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 10px 12px;
-  }
-
-  .metric-label {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-dim);
-  }
-
-  .metric-value {
-    font-family: var(--mono);
-    font-size: 16px;
-    font-weight: 600;
-    color: var(--text);
-    margin-top: 2px;
-  }
-
-  .metric-value.accent { color: #ff6b81; }
-
-  .history-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .history-item {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 12px;
-    padding: 10px 12px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    cursor: pointer;
-    transition: border-color 0.15s;
-    text-align: left;
-    width: 100%;
-    color: inherit;
-    font: inherit;
-  }
-
-  .history-item:hover { border-color: var(--accent); }
-
-  .history-text {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 13px;
-    color: var(--text);
-  }
-
-  .history-meta {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .empty-note {
-    color: var(--text-dim);
-    font-size: 12px;
-  }
-
-  .live-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: #fda4af;
-    background: rgba(220, 31, 58, 0.16);
-    border: 1px solid rgba(220, 31, 58, 0.45);
-    padding: 2px 8px;
-    border-radius: 999px;
-  }
-
-  .live-badge .live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: pulse 1.1s infinite;
-  }
-
-  .transcript-committed { color: var(--text); }
-
-  .transcript-partial {
-    color: var(--text-muted);
-    font-style: italic;
-  }
-
-  .transcript-cursor {
-    display: inline-block;
-    width: 2px;
-    height: 1em;
-    background: var(--accent);
-    margin-left: 3px;
-    vertical-align: -0.15em;
-    animation: blink 0.9s steps(2, start) infinite;
-  }
-
-  @keyframes blink {
-    to { opacity: 0; }
-  }
-
-  .mini-segmented {
-    display: inline-flex;
-    height: 26px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 2px;
-    gap: 2px;
-  }
-
-  .mini-segmented button {
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-family: var(--sans);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 0 8px;
-    border-radius: 4px;
-    cursor: pointer;
-    transition: background 0.15s, color 0.15s;
-  }
-
-  .mini-segmented button.active {
-    background: var(--accent);
-    color: #fff;
-  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body.dragover { outline: 2px dashed var(--accent); outline-offset: -8px; }
+main { max-width: 900px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 2px; }
+a { color: var(--accent); }
+.sub { color: var(--muted); font-size: 13px; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 16px 0 10px; }
+button, select, label.file {
+  max-width: 100%; font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
+}
+button, label.file { cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.on { background: var(--live); border-color: var(--live); color: #fff; }
+button:disabled, select:disabled { opacity: .5; cursor: default; }
+label.file input { display: none; }
+#status { color: var(--muted); font-size: 13px; min-height: 20px; margin: 8px 0; font-variant-numeric: tabular-nums; }
+#player { width: 100%; margin: 8px 0; display: none; max-height: 360px; border-radius: 8px; }
+#out {
+  unicode-bidi: plaintext; text-align: start;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; min-height: 220px; max-height: 62vh; overflow-y: auto;
+  font-size: 17px; line-height: 1.6; white-space: pre-wrap;
+}
+.tail { color: var(--muted); }
+.empty { color: var(--faint); font-size: 15px; }
+.samples {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin-top: 14px; font-size: 13px; color: var(--muted);
+}
+.samples button { font-size: 12px; padding: 4px 10px; border-radius: 6px; }
 </style>
 </head>
 <body>
-<div class="app">
-  <header>
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
-          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-          <line x1="12" y1="19" x2="12" y2="22"/>
-        </svg>
-      </div>
-      <div>
-        <h1>cohere-transcribe<span>.blood</span></h1>
-        <div class="brand-sub">Blood 0.0.22 · Apple Metal · 0 Network</div>
-      </div>
-    </div>
-    <div class="status-pill" id="statusPill">
-      <span class="dot" id="statusDot"></span>
-      <span id="statusText">Connecting...</span>
-    </div>
-  </header>
-
-  <section class="card controls-bar">
-    <div class="field">
-      <label for="modelSelect">Model (.ctb)</label>
-      <select id="modelSelect"><option value="">Loading models...</option></select>
-    </div>
-    <div class="field">
-      <label for="langSelect">Language</label>
-      <select id="langSelect"><option value="auto">Auto-detect</option></select>
-    </div>
-    <div class="field">
-      <label>Mode</label>
-      <div class="segmented" role="group" aria-label="Transcript mode">
-        <button type="button" id="modeVerbatim" class="active" data-mode="verbatim">Verbatim</button>
-        <button type="button" id="modeClean" data-mode="clean">Clean</button>
-      </div>
-    </div>
-  </section>
-
-  <section class="input-grid">
-    <div class="card mic-box" style="margin-bottom:0">
-      <div class="card-title">
-        <span>Microphone</span>
-        <div style="display:flex;align-items:center;gap:10px">
-          <div class="mini-segmented" role="group" aria-label="Mic streaming mode">
-            <button type="button" id="micLiveBtn" class="active" title="Transcribe continuously every ~350 ms as you speak">Live</button>
-            <button type="button" id="micBatchBtn" title="Record first, then transcribe on stop">Batch</button>
-          </div>
-          <span class="timer" id="recTimer">00:00.0</span>
-        </div>
-      </div>
-      <div class="mic-controls">
-        <button type="button" class="btn-record" id="recordBtn">
-          <span class="rec-dot"></span>
-          <span id="recordBtnLabel">Start Live Mic</span>
-        </button>
-        <span class="empty-note" id="micHint">Streams every ~350 ms on Apple Metal, commits on pauses</span>
-      </div>
-      <canvas id="waveform" width="440" height="76"></canvas>
-    </div>
-
-    <div class="card" style="margin-bottom:0">
-      <div class="card-title">
-        <span>Upload / Drop Audio</span>
-        <span class="empty-note">WAV · MP3 · M4A · OGG · WebM · FLAC</span>
-      </div>
-      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload audio file">
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#dc1f3a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-          <polyline points="17 8 12 3 7 8"/>
-          <line x1="12" y1="3" x2="12" y2="15"/>
-        </svg>
-        <strong>Drop audio file or click to browse</strong>
-        <span id="uploadHint">Decoded locally via Web Audio API (no ffmpeg)</span>
-      </div>
-      <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" hidden>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-title">
-      <span>Built-in Test Clips</span>
-      <span class="empty-note" id="samplesCount">Loading...</span>
-    </div>
-    <div class="samples-bar" id="samplesBar"></div>
-    <div class="player-row" id="playerRow">
-      <span class="empty-note" id="playerLabel" style="white-space:nowrap">Preview:</span>
-      <audio id="audioPlayer" controls></audio>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="output-header">
-      <div class="card-title" style="margin:0;display:flex;align-items:center;gap:8px">
-        <span>Transcript</span>
-        <span class="live-badge" id="liveBadge" style="display:none"><span class="live-dot"></span>Live</span>
-      </div>
-      <div style="display:flex;gap:8px;align-items:center">
-        <span class="empty-note" id="sourceLabel"></span>
-        <button type="button" class="btn-secondary" id="copyBtn">Copy</button>
-      </div>
-    </div>
-    <div class="transcript-box empty" id="transcriptBox" dir="auto">Record, drop an audio file, or click a test clip to transcribe locally on Apple Metal.</div>
-    <div class="metrics-strip">
-      <div class="metric">
-        <div class="metric-label">Latency</div>
-        <div class="metric-value accent" id="metricLatency">--</div>
-      </div>
-      <div class="metric">
-        <div class="metric-label">Audio</div>
-        <div class="metric-value" id="metricAudio">--</div>
-      </div>
-      <div class="metric">
-        <div class="metric-label">Speed</div>
-        <div class="metric-value" id="metricRtfx">--</div>
-      </div>
-      <div class="metric">
-        <div class="metric-label">Config</div>
-        <div class="metric-value" id="metricConfig" style="font-size:13px">--</div>
-      </div>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-title">
-      <span>Recent History</span>
-      <button type="button" class="btn-secondary" id="clearHistoryBtn" style="height:26px;font-size:11px">Clear</button>
-    </div>
-    <div class="history-list" id="historyList">
-      <div class="empty-note">No transcriptions yet.</div>
-    </div>
-  </section>
-</div>
+<main>
+  <h1>cohere-transcribe.blood</h1>
+  <div class="sub">Offline speech recognition running locally in Blood 0.0.22 + Apple Metal: no audio leaves the device.
+    <a href="https://github.com/tristan-mcinnis/cohere-transcribe.blood">cohere-transcribe.blood</a></div>
+  <div class="bar">
+    <button id="mic" class="primary" disabled>● Record</button>
+    <select id="model" disabled></select>
+    <select id="lang" disabled></select>
+    <select id="mode" disabled>
+      <option value="verbatim">Verbatim</option>
+      <option value="clean">Clean</option>
+    </select>
+    <label class="file" id="filebtn">Transcribe a file…<input type="file" id="file" accept="audio/*,video/*" disabled></label>
+    <button id="copy" disabled>Copy</button>
+    <button id="clear" disabled>Clear</button>
+    <button id="save" hidden>Save audio</button>
+  </div>
+  <div id="status">Loading…</div>
+  <video id="player" controls></video>
+  <div id="out"><span class="empty">Transcript appears here. Record, or drop an audio or video file on the page.</span></div>
+  <div id="samples" class="samples" hidden></div>
+</main>
 
 <script>
-(() => {
-  const TARGET_SR = 16000;
-  const LIVE_TICK_MS = 350;
-  const LIVE_MIN_AUDIO_SAMPLES = Math.floor(TARGET_SR * 0.35); // 0.35 s
-  const LIVE_MIN_NEW_SAMPLES = Math.floor(TARGET_SR * 0.25);   // 0.25 s
-  const LIVE_SILENCE_RMS = 0.011;
-  const LIVE_PAUSE_COMMIT_MS = 850;
-  const LIVE_SOFT_CAP_SAMPLES = TARGET_SR * 22;
-  const LIVE_HARD_CAP_SAMPLES = TARGET_SR * 26;
+const $ = id => document.getElementById(id);
+const status = s => $("status").textContent = s;
+const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
-  let currentMode = "verbatim";
-  let liveStreamEnabled = true;
-  let isRecording = false;
-  let mediaStream = null;
-  let audioCtx = null;
-  let analyser = null;
-  let processor = null;
-  let recordSampleRate = 48000;
-  let resamplePhase = 0;
-  let pcm16kChunks = [];
-  let pcm16kTotal = 0;
-  let segStartSample = 0;
-  let segHasSpeech = false;
-  let segLastSpeechMs = 0;
-  let lastSentSample = 0;
-  let committedParts = [];
-  let livePartialText = "";
-  let liveInFlight = false;
-  let liveTimer = 0;
-  let liveLastMetrics = null;
-  let recStartMs = 0;
-  let recRaf = 0;
-  let lastTranscript = "";
-  let historyItems = [];
-  let previewObjectUrl = null;
+const TARGET_SR = 16000;
+const LIVE_TICK_MS = 350;
+const LIVE_MIN_AUDIO_SAMPLES = Math.floor(TARGET_SR * 0.35);
+const LIVE_MIN_NEW_SAMPLES = Math.floor(TARGET_SR * 0.25);
+const LIVE_MIN_SPEECH_RMS = 0.001;
+const LIVE_PAUSE_COMMIT_MS = 850;
+const LIVE_SOFT_CAP_SAMPLES = TARGET_SR * 22;
+const LIVE_HARD_CAP_SAMPLES = TARGET_SR * 26;
 
-  const $ = (id) => document.getElementById(id);
-  const statusDot = $("statusDot");
-  const statusText = $("statusText");
-  const modelSelect = $("modelSelect");
-  const langSelect = $("langSelect");
-  const modeVerbatim = $("modeVerbatim");
-  const modeClean = $("modeClean");
-  const micLiveBtn = $("micLiveBtn");
-  const micBatchBtn = $("micBatchBtn");
-  const micHint = $("micHint");
-  const recordBtn = $("recordBtn");
-  const recordBtnLabel = $("recordBtnLabel");
-  const recTimer = $("recTimer");
-  const waveCanvas = $("waveform");
-  const waveCtx = waveCanvas.getContext("2d");
-  const dropzone = $("dropzone");
-  const fileInput = $("fileInput");
-  const samplesBar = $("samplesBar");
-  const samplesCount = $("samplesCount");
-  const playerRow = $("playerRow");
-  const playerLabel = $("playerLabel");
-  const audioPlayer = $("audioPlayer");
-  const transcriptBox = $("transcriptBox");
-  const liveBadge = $("liveBadge");
-  const sourceLabel = $("sourceLabel");
-  const copyBtn = $("copyBtn");
-  const metricLatency = $("metricLatency");
-  const metricAudio = $("metricAudio");
-  const metricRtfx = $("metricRtfx");
-  const metricConfig = $("metricConfig");
-  const historyList = $("historyList");
-  const clearHistoryBtn = $("clearHistoryBtn");
+let ready = false;
+let recording = null;
+let recChunks = [];
+let recTotal = 0;
+let segStart = 0;
+let segHasSpeech = false;
+let segLastSpeechMs = 0;
+let noiseFloor = 0.0004;
+let lastSentSample = 0;
+let liveInFlight = false;
+let liveTimer = 0;
 
-  function setStatus(state, text) {
-    statusDot.className = "dot " + state;
-    statusText.textContent = text;
-  }
+// paragraphs: array of arrays of committed phrase strings (one paragraph per recording/file)
+let paras = [[]];
+let liveTail = "";
+let follow = true;
+let playerUrl = null;
 
-  function setMode(mode) {
-    currentMode = mode;
-    modeVerbatim.classList.toggle("active", mode === "verbatim");
-    modeClean.classList.toggle("active", mode === "clean");
-  }
+$("out").addEventListener("scroll", () => {
+  const o = $("out");
+  follow = o.scrollTop + o.clientHeight >= o.scrollHeight - 40;
+});
 
-  function setMicLiveMode(live) {
-    if (isRecording) return;
-    liveStreamEnabled = live;
-    micLiveBtn.classList.toggle("active", live);
-    micBatchBtn.classList.toggle("active", !live);
-    recordBtnLabel.textContent = live ? "Start Live Mic" : "Start Recording";
-    micHint.textContent = live
-      ? "Streams every ~350 ms on Apple Metal, commits on pauses"
-      : "Records full clip, then transcribes on stop";
-  }
+const frozenEl = document.createElement("span");
+const tailEl = document.createElement("span");
+tailEl.className = "tail";
 
-  modeVerbatim.addEventListener("click", () => setMode("verbatim"));
-  modeClean.addEventListener("click", () => setMode("clean"));
-  micLiveBtn.addEventListener("click", () => setMicLiveMode(true));
-  micBatchBtn.addEventListener("click", () => setMicLiveMode(false));
-
-  function drawIdleWave() {
-    const w = waveCanvas.width;
-    const h = waveCanvas.height;
-    waveCtx.clearRect(0, 0, w, h);
-    waveCtx.strokeStyle = "#253047";
-    waveCtx.lineWidth = 1.5;
-    waveCtx.beginPath();
-    waveCtx.moveTo(0, h / 2);
-    waveCtx.lineTo(w, h / 2);
-    waveCtx.stroke();
-  }
-  drawIdleWave();
-
-  function formatTimer(ms) {
-    const totalSec = ms / 1000;
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    return String(mins).padStart(2, "0") + ":" + secs.toFixed(1).padStart(4, "0");
-  }
-
-  function encodeWav16kMono(samples) {
-    const numSamples = samples.length;
-    const buffer = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buffer);
-    const writeStr = (off, str) => {
-      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
-    };
-    writeStr(0, "RIFF");
-    view.setUint32(4, 36 + numSamples * 2, true);
-    writeStr(8, "WAVE");
-    writeStr(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, 1, true); // mono
-    view.setUint32(24, TARGET_SR, true);
-    view.setUint32(28, TARGET_SR * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, "data");
-    view.setUint32(40, numSamples * 2, true);
-    let offset = 44;
-    for (let i = 0; i < numSamples; i++) {
-      let s = samples[i];
-      if (s > 1) s = 1;
-      else if (s < -1) s = -1;
-      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-      offset += 2;
-    }
-    return new Uint8Array(buffer);
-  }
-
-  async function resampleBufferToWav16k(audioBuffer) {
-    const targetFrames = Math.max(1, Math.ceil(audioBuffer.duration * TARGET_SR));
-    const offline = new OfflineAudioContext(1, targetFrames, TARGET_SR);
-    const src = offline.createBufferSource();
-    src.buffer = audioBuffer;
-    src.connect(offline.destination);
-    src.start(0);
-    const rendered = await offline.startRendering();
-    return encodeWav16kMono(rendered.getChannelData(0));
-  }
-
-  function downsampleLinear(input, srcRate) {
-    if (srcRate === TARGET_SR) return new Float32Array(input);
-    const ratio = srcRate / TARGET_SR;
-    const estLen = Math.ceil((input.length - resamplePhase) / ratio);
-    if (estLen <= 0) {
-      resamplePhase -= input.length;
-      return new Float32Array(0);
-    }
-    const out = new Float32Array(estLen);
-    let idx = 0;
-    let pos = resamplePhase;
-    while (pos < input.length && idx < out.length) {
-      const i0 = Math.floor(pos);
-      const frac = pos - i0;
-      const s0 = input[i0];
-      const s1 = i0 + 1 < input.length ? input[i0 + 1] : s0;
-      out[idx++] = s0 + (s1 - s0) * frac;
-      pos += ratio;
-    }
-    resamplePhase = pos - input.length;
-    return idx === out.length ? out : out.subarray(0, idx);
-  }
-
-  function slicePcm16k(startSample, endSample) {
-    const start = Math.max(0, startSample);
-    const end = Math.min(pcm16kTotal, endSample);
-    const len = end - start;
-    if (len <= 0) return new Float32Array(0);
-    const out = new Float32Array(len);
-    let cursor = 0;
-    let outPos = 0;
-    for (const chunk of pcm16kChunks) {
-      const cEnd = cursor + chunk.length;
-      if (cEnd > start && cursor < end) {
-        const s = Math.max(0, start - cursor);
-        const e = Math.min(chunk.length, end - cursor);
-        out.set(chunk.subarray(s, e), outPos);
-        outPos += e - s;
-      }
-      cursor = cEnd;
-      if (cursor >= end) break;
-    }
-    return out;
-  }
-
-  function computeRms(samples) {
-    if (!samples.length) return 0;
-    let sum = 0;
-    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-    return Math.sqrt(sum / samples.length);
-  }
-
-  function isCjkJoin(parts, lang) {
-    if (lang === "zh" || lang === "ja") return true;
-    const joined = parts.join("");
-    let cjk = 0, letters = 0;
-    for (const ch of joined) {
-      const cp = ch.codePointAt(0);
-      if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
-        cjk++;
-        letters++;
-      } else if (/[A-Za-z\u00C0-\u024F]/.test(ch)) {
-        letters++;
-      }
-    }
-    return letters > 0 && cjk * 2 > letters;
-  }
-
-  function joinTexts(parts, lang) {
-    const clean = parts.map((s) => (s || "").trim()).filter(Boolean);
-    if (!clean.length) return "";
-    return clean.join(isCjkJoin(clean, lang) ? "" : " ");
-  }
-
-  function renderLiveTranscript(isLiveActive) {
-    const lang = langSelect.value || "auto";
-    const committed = joinTexts(committedParts, lang);
-    const partial = (livePartialText || "").trim();
-    const combined = joinTexts([committed, partial], lang);
-    lastTranscript = combined;
-    liveBadge.style.display = isLiveActive ? "inline-flex" : "none";
-
-    transcriptBox.className = "transcript-box" + (!combined && !isLiveActive ? " empty" : "");
-    transcriptBox.innerHTML = "";
-    if (!combined) {
-      if (isLiveActive) {
-        const span = document.createElement("span");
-        span.className = "transcript-partial";
-        span.textContent = "Listening...";
-        transcriptBox.appendChild(span);
-        const cur = document.createElement("span");
-        cur.className = "transcript-cursor";
-        transcriptBox.appendChild(cur);
-      } else {
-        transcriptBox.textContent = "(empty transcript)";
-      }
-      return;
-    }
-    if (committed) {
-      const cSpan = document.createElement("span");
-      cSpan.className = "transcript-committed";
-      cSpan.textContent = committed;
-      transcriptBox.appendChild(cSpan);
-    }
-    if (partial) {
-      if (committed) {
-        const sep = isCjkJoin([committed, partial], lang) ? "" : " ";
-        if (sep) transcriptBox.appendChild(document.createTextNode(sep));
-      }
-      const pSpan = document.createElement("span");
-      pSpan.className = "transcript-partial";
-      pSpan.textContent = partial;
-      transcriptBox.appendChild(pSpan);
-    }
-    if (isLiveActive) {
-      const cur = document.createElement("span");
-      cur.className = "transcript-cursor";
-      transcriptBox.appendChild(cur);
+function isCjkJoin(parts, lang) {
+  if (lang === "zh" || lang === "ja") return true;
+  const joined = parts.join("");
+  let cjk = 0, letters = 0;
+  for (const ch of joined) {
+    const cp = ch.codePointAt(0);
+    if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
+      cjk++; letters++;
+    } else if (/[A-Za-z\u00C0-\u024F]/.test(ch)) {
+      letters++;
     }
   }
+  return letters > 0 && cjk * 2 > letters;
+}
 
-  async function postWav(wavBytes, lang, mode, isLiveTick) {
-    const url = `/api/transcribe?lang=${encodeURIComponent(lang)}&mode=${encodeURIComponent(mode)}${isLiveTick ? "&live=1" : ""}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "audio/wav" },
-      body: wavBytes,
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
-    }
-    return data;
-  }
+function joinParts(parts, lang) {
+  const clean = parts.map(s => (s || "").trim()).filter(Boolean);
+  if (!clean.length) return "";
+  return clean.join(isCjkJoin(clean, lang) ? "" : " ");
+}
 
-  async function decodeFileToWav16k(file) {
-    const raw = await file.arrayBuffer();
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    try {
-      const decoded = await ctx.decodeAudioData(raw.slice(0));
-      return await resampleBufferToWav16k(decoded);
-    } finally {
-      await ctx.close();
-    }
-  }
-
-  function showAudioPreview(blobOrUrl, label) {
-    if (previewObjectUrl) {
-      URL.revokeObjectURL(previewObjectUrl);
-      previewObjectUrl = null;
-    }
-    if (typeof blobOrUrl === "string") {
-      audioPlayer.src = blobOrUrl;
+function currentText() {
+  const lang = $("lang").value || "auto";
+  const blocks = paras.map(p => joinParts(p, lang)).filter(Boolean);
+  const t = (liveTail || "").trim();
+  if (t) {
+    if (paras[paras.length - 1].length) {
+      const last = blocks.pop();
+      blocks.push(joinParts([last, t], lang));
     } else {
-      previewObjectUrl = URL.createObjectURL(blobOrUrl);
-      audioPlayer.src = previewObjectUrl;
-    }
-    playerLabel.textContent = label;
-    playerRow.classList.add("visible");
-  }
-
-  function renderResult(res, label) {
-    liveBadge.style.display = "none";
-    lastTranscript = res.text || "";
-    transcriptBox.className = "transcript-box" + (lastTranscript ? "" : " empty");
-    transcriptBox.textContent = lastTranscript || "(empty transcript)";
-    sourceLabel.textContent = label;
-    metricLatency.textContent = res.latency_ms.toFixed(1) + " ms";
-    metricAudio.textContent = res.audio_s.toFixed(2) + " s";
-    metricRtfx.textContent = res.rtfx.toFixed(1) + "x RT";
-    metricConfig.textContent = `${res.lang} · ${res.mode}`;
-  }
-
-  function renderError(msg, label) {
-    liveBadge.style.display = "none";
-    lastTranscript = "";
-    transcriptBox.className = "transcript-box error";
-    transcriptBox.textContent = "Error: " + msg;
-    sourceLabel.textContent = label || "";
-  }
-
-  function pushHistory(res, label) {
-    const item = {
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-      label,
-      res,
-    };
-    historyItems.unshift(item);
-    if (historyItems.length > 12) historyItems.pop();
-    renderHistory();
-  }
-
-  function renderHistory() {
-    historyList.innerHTML = "";
-    if (!historyItems.length) {
-      historyList.innerHTML = '<div class="empty-note">No transcriptions yet.</div>';
-      return;
-    }
-    for (const item of historyItems) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "history-item";
-      const txt = document.createElement("span");
-      txt.className = "history-text";
-      txt.textContent = item.res.text || "(empty)";
-      const meta = document.createElement("span");
-      meta.className = "history-meta";
-      meta.textContent = `${item.time} · ${item.label} · ${item.res.lang} · ${item.res.latency_ms.toFixed(0)} ms (${item.res.rtfx.toFixed(1)}x)`;
-      btn.appendChild(txt);
-      btn.appendChild(meta);
-      btn.addEventListener("click", () => renderResult(item.res, item.label));
-      historyList.appendChild(btn);
+      blocks.push(t);
     }
   }
+  return blocks.join("\n\n");
+}
 
-  clearHistoryBtn.addEventListener("click", () => {
-    historyItems = [];
-    renderHistory();
+function show() {
+  const out = $("out");
+  const lang = $("lang").value || "auto";
+  const committedBlocks = paras.map(p => joinParts(p, lang)).filter(Boolean);
+  const hasCurPara = paras[paras.length - 1].length > 0;
+  const frozenText = committedBlocks.join("\n\n");
+  const t = (liveTail || "").trim();
+
+  if (!frozenText && !t) {
+    out.innerHTML = '<span class="empty">Transcript appears here. Record, or drop an audio or video file on the page.</span>';
+    $("copy").disabled = true;
+    return;
+  }
+  if (!out.contains(frozenEl)) {
+    out.innerHTML = "";
+    out.append(frozenEl, tailEl);
+  }
+  frozenEl.textContent = frozenText;
+  if (t) {
+    const sep = !frozenText ? "" : (!hasCurPara ? "\n\n" : (isCjkJoin([committedBlocks[committedBlocks.length - 1], t], lang) ? "" : " "));
+    tailEl.textContent = sep + t;
+  } else {
+    tailEl.textContent = "";
+  }
+  $("copy").disabled = false;
+  if (follow) out.scrollTop = out.scrollHeight;
+}
+
+function newPara() {
+  if (paras[paras.length - 1].length) paras.push([]);
+}
+
+function clearText() {
+  paras = [[]];
+  liveTail = "";
+  show();
+}
+
+function busy(b) {
+  ["mic", "model", "lang", "mode", "file"].forEach(id => $(id).disabled = b);
+}
+
+function computeRms(samples) {
+  if (!samples.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+function slicePcm(startSample, endSample) {
+  const start = Math.max(0, startSample);
+  const end = Math.min(recTotal, endSample);
+  const len = end - start;
+  if (len <= 0) return new Float32Array(0);
+  const out = new Float32Array(len);
+  let cursor = 0, outPos = 0;
+  for (const c of recChunks) {
+    const cEnd = cursor + c.length;
+    if (cEnd > start && cursor < end) {
+      const s = Math.max(0, start - cursor);
+      const e = Math.min(c.length, end - cursor);
+      out.set(c.subarray(s, e), outPos);
+      outPos += e - s;
+    }
+    cursor = cEnd;
+    if (cursor >= end) break;
+  }
+  return out;
+}
+
+function encodeWav16k(samples) {
+  const n = samples.length;
+  const buf = new ArrayBuffer(44 + 2 * n);
+  const b = new DataView(buf);
+  const str = (o, t) => [...t].forEach((ch, i) => b.setUint8(o + i, ch.charCodeAt(0)));
+  str(0, "RIFF"); b.setUint32(4, 36 + 2 * n, true); str(8, "WAVEfmt "); b.setUint32(16, 16, true);
+  b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, TARGET_SR, true); b.setUint32(28, TARGET_SR * 2, true);
+  b.setUint16(32, 2, true); b.setUint16(34, 16, true); str(36, "data"); b.setUint32(40, 2 * n, true);
+  let o = 44;
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    b.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+    o += 2;
+  }
+  return new Uint8Array(buf);
+}
+
+async function postWav(wavBytes, lang, mode, isLive) {
+  const url = `/api/transcribe?lang=${encodeURIComponent(lang)}&mode=${encodeURIComponent(mode)}${isLive ? "&live=1" : ""}`;
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wavBytes });
+  const data = await r.json();
+  if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+// Microphone via AudioWorklet (3-tap anti-alias + linear resample to 16 kHz, 40 ms chunks)
+async function openMic(raw, onChunk) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: raw ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true
   });
+  const ctx = new AudioContext();
+  const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.t=0;this.p=0;this.q=0;this.o=[]}
+process(i){const c=i[0][0];if(!c)return true;const r=this.r,n=c.length,x=new Float32Array(n);
+for(let j=0;j<n;j++){const a=j>0?c[j-1]:this.p,b=c[j],d=j+1<n?c[j+1]:c[j];x[j]=r>=2?(a+b+d)/3:b}
+let t=this.t;while(t<n-1){const k=Math.floor(t),f=t-k,a=k<0?this.q:x[k];this.o.push(a+(x[k+1]-a)*f);t+=r}
+this.t=t-n;this.p=c[n-1];this.q=x[n-1];
+if(this.o.length>=640){const o=Float32Array.from(this.o);this.o=[];this.port.postMessage(o,[o.buffer])}return true}}
+registerProcessor("p",P)`;
+  const modUrl = URL.createObjectURL(new Blob([proc], { type: "text/javascript" }));
+  try {
+    await ctx.audioWorklet.addModule(modUrl);
+  } finally {
+    URL.revokeObjectURL(modUrl);
+  }
+  const src = ctx.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(ctx, "p");
+  node.port.onmessage = ev => onChunk(ev.data);
+  src.connect(node);
+  if (ctx.state === "suspended") await ctx.resume();
+  return { stream, ctx, node };
+}
 
-  async function submitWavBytes(wavBytes, label, langOverride) {
-    const lang = langOverride || langSelect.value || "auto";
-    const mode = currentMode;
-    setStatus("busy", `Transcribing (${lang}, ${mode})...`);
-    try {
-      const url = `/api/transcribe?lang=${encodeURIComponent(lang)}&mode=${encodeURIComponent(mode)}`;
-      const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "audio/wav" },
-        body: wavBytes,
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${resp.status}`);
-      }
-      renderResult(data, label);
-      pushHistory(data, label);
-      setStatus("ready", `Ready · ${data.model || modelSelect.value}`);
-    } catch (err) {
-      renderError(err.message || String(err), label);
-      setStatus("error", "Transcription error");
+function closeMic(m) {
+  if (!m) return;
+  try { m.node?.disconnect(); } catch {}
+  try { m.stream?.getTracks().forEach(t => t.stop()); } catch {}
+  try { m.ctx?.close(); } catch {}
+}
+
+function feedPcm16k(chunk, nowMs = performance.now()) {
+  recChunks.push(chunk);
+  recTotal += chunk.length;
+  // Evaluate 40 ms (640-sample) frames against adaptive noise floor
+  const frame = 640;
+  let detected = false;
+  for (let off = 0; off < chunk.length; off += frame) {
+    const rms = computeRms(chunk.subarray(off, Math.min(off + frame, chunk.length)));
+    const thr = Math.max(LIVE_MIN_SPEECH_RMS, noiseFloor * 2.5);
+    if (rms >= thr) {
+      detected = true;
+    } else if (rms > 0) {
+      noiseFloor = noiseFloor * 0.92 + rms * 0.08;
     }
   }
-
-  async function liveStreamingTick() {
-    if (!isRecording || !liveStreamEnabled || liveInFlight) return;
-    const endSample = pcm16kTotal;
-    const segLen = endSample - segStartSample;
-    if (!segHasSpeech || segLen < LIVE_MIN_AUDIO_SAMPLES) return;
-
-    const now = performance.now();
-    const silenceMs = now - segLastSpeechMs;
-    const shouldCommit =
-      silenceMs >= LIVE_PAUSE_COMMIT_MS ||
-      (segLen >= LIVE_SOFT_CAP_SAMPLES && silenceMs >= 300) ||
-      segLen >= LIVE_HARD_CAP_SAMPLES;
-
-    if (!shouldCommit && endSample - lastSentSample < LIVE_MIN_NEW_SAMPLES) return;
-
-    liveInFlight = true;
-    const lang = langSelect.value || "auto";
-    const mode = currentMode;
-    try {
-      const slice = slicePcm16k(segStartSample, endSample);
-      if (slice.length < LIVE_MIN_AUDIO_SAMPLES) return;
-      const wavBytes = encodeWav16kMono(slice);
-      lastSentSample = endSample;
-      const data = await postWav(wavBytes, lang, mode, true);
-      liveLastMetrics = data;
-      metricLatency.textContent = data.latency_ms.toFixed(1) + " ms";
-      metricAudio.textContent = (pcm16kTotal / TARGET_SR).toFixed(2) + " s";
-      metricRtfx.textContent = data.rtfx.toFixed(1) + "x RT";
-      metricConfig.textContent = `${data.lang} · ${data.mode} · live`;
-      sourceLabel.textContent = "Live Microphone";
-
-      if (shouldCommit) {
-        if ((data.text || "").trim()) committedParts.push(data.text.trim());
-        livePartialText = "";
-        segStartSample = endSample;
-        segHasSpeech = false;
-        lastSentSample = endSample;
-      } else {
-        livePartialText = data.text || "";
-      }
-      renderLiveTranscript(isRecording);
-    } catch (err) {
-      if (isRecording) setStatus("error", "Live error: " + (err.message || err));
-    } finally {
-      liveInFlight = false;
-    }
+  if (detected) {
+    segHasSpeech = true;
+    segLastSpeechMs = nowMs;
   }
+}
 
-  // Microphone recording
-  function drawLiveWave() {
-    if (!isRecording || !analyser) return;
-    const buf = new Uint8Array(analyser.fftSize);
-    analyser.getByteTimeDomainData(buf);
-    const w = waveCanvas.width;
-    const h = waveCanvas.height;
-    waveCtx.clearRect(0, 0, w, h);
-    const speaking = performance.now() - segLastSpeechMs < 400 && segHasSpeech;
-    waveCtx.strokeStyle = speaking ? "#dc1f3a" : "#475569";
-    waveCtx.lineWidth = speaking ? 2.2 : 1.5;
-    waveCtx.beginPath();
-    const slice = w / buf.length;
-    for (let i = 0; i < buf.length; i++) {
-      const v = (buf[i] - 128) / 128;
-      const y = h / 2 + v * (h * 0.44);
-      if (i === 0) waveCtx.moveTo(0, y);
-      else waveCtx.lineTo(i * slice, y);
-    }
-    waveCtx.stroke();
-    recTimer.textContent = formatTimer(performance.now() - recStartMs);
-    recRaf = requestAnimationFrame(drawLiveWave);
-  }
+async function liveTick(nowMs = performance.now()) {
+  if (!recording || liveInFlight) return;
+  const endSample = recTotal;
+  const segLen = endSample - segStart;
+  if (!segHasSpeech || segLen < LIVE_MIN_AUDIO_SAMPLES) return;
 
-  async function startRecording() {
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      recordSampleRate = audioCtx.sampleRate;
-      resamplePhase = 0;
-      pcm16kChunks = [];
-      pcm16kTotal = 0;
-      segStartSample = 0;
+  const silenceMs = nowMs - segLastSpeechMs;
+  const shouldCommit =
+    silenceMs >= LIVE_PAUSE_COMMIT_MS ||
+    (segLen >= LIVE_SOFT_CAP_SAMPLES && silenceMs >= 300) ||
+    segLen >= LIVE_HARD_CAP_SAMPLES;
+
+  if (!shouldCommit && endSample - lastSentSample < LIVE_MIN_NEW_SAMPLES) return;
+
+  liveInFlight = true;
+  const lang = $("lang").value || "auto";
+  const mode = $("mode").value || "verbatim";
+  try {
+    const slice = slicePcm(segStart, endSample);
+    if (slice.length < LIVE_MIN_AUDIO_SAMPLES) return;
+    lastSentSample = endSample;
+    const data = await postWav(encodeWav16k(slice), lang, mode, true);
+    if (shouldCommit) {
+      if ((data.text || "").trim()) paras[paras.length - 1].push(data.text.trim());
+      liveTail = "";
+      segStart = endSample;
       segHasSpeech = false;
-      segLastSpeechMs = 0;
-      lastSentSample = 0;
-      committedParts = [];
-      livePartialText = "";
-      liveInFlight = false;
-      liveLastMetrics = null;
+      lastSentSample = endSample;
+    } else {
+      liveTail = data.text || "";
+    }
+    show();
+    if (recording) {
+      status(`Listening… ${(recTotal / TARGET_SR).toFixed(1)} s · ${data.latency_ms.toFixed(0)} ms (${data.rtfx.toFixed(0)}× RT)`);
+    }
+  } catch (err) {
+    if (recording) status("Live error: " + (err.message || err));
+  } finally {
+    liveInFlight = false;
+  }
+}
 
-      const source = audioCtx.createMediaStreamSource(mediaStream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
-      processor = audioCtx.createScriptProcessor(2048, 1, 1);
-      processor.onaudioprocess = (ev) => {
-        if (!isRecording) return;
-        const down = downsampleLinear(ev.inputBuffer.getChannelData(0), recordSampleRate);
-        if (!down.length) return;
-        pcm16kChunks.push(down);
-        pcm16kTotal += down.length;
-        if (computeRms(down) >= LIVE_SILENCE_RMS) {
-          segHasSpeech = true;
-          segLastSpeechMs = performance.now();
+async function startMic() {
+  $("player").style.display = "none";
+  $("save").hidden = true;
+  recChunks = [];
+  recTotal = 0;
+  segStart = 0;
+  segHasSpeech = false;
+  segLastSpeechMs = 0;
+  noiseFloor = 0.0004;
+  lastSentSample = 0;
+  liveTail = "";
+  liveInFlight = false;
+  newPara();
+  busy(true);
+  try {
+    let peak = 0, heard = 0, raw = true;
+    const rec = {};
+    const onChunk = x => {
+      for (const v of x) peak = Math.max(peak, Math.abs(v));
+      heard += x.length;
+      if (heard >= 2 * TARGET_SR && peak < 0.001 && recording?.rec === rec) {
+        if (raw) {
+          raw = false; heard = 0;
+          closeMic(recording);
+          openMic(false, onChunk).then(m => { if (recording?.rec === rec) Object.assign(recording, m); else closeMic(m); })
+            .catch(err => status("Microphone: " + err.message));
+        } else if (heard < 2 * TARGET_SR + x.length) {
+          const t = recording.stream.getAudioTracks()[0];
+          status(`No sound from "${t?.label || "microphone"}": it may be muted or another input is active.`);
         }
-      };
-      source.connect(analyser);
-      analyser.connect(processor);
-      processor.connect(audioCtx.destination);
-      isRecording = true;
-      recStartMs = performance.now();
-      recordBtn.classList.add("recording");
-      recordBtnLabel.textContent = liveStreamEnabled ? "Stop Live Mic" : "Stop & Transcribe";
-      if (liveStreamEnabled) {
-        setStatus("busy", "Live transcribing on Apple Metal...");
-        sourceLabel.textContent = "Live Microphone";
-        renderLiveTranscript(true);
-        liveTimer = setInterval(liveStreamingTick, LIVE_TICK_MS);
-      } else {
-        setStatus("busy", "Recording microphone...");
       }
-      drawLiveWave();
-    } catch (err) {
-      renderError("Microphone permission failed: " + (err.message || err), "Microphone");
-      setStatus("error", "Mic unavailable");
-    }
+      feedPcm16k(x);
+    };
+    const m = await openMic(true, onChunk);
+    recording = { ...m, rec };
+    $("mic").disabled = false;
+    $("mic").textContent = "■ Stop";
+    $("mic").classList.add("on");
+    status("Listening…");
+    liveTimer = setInterval(() => liveTick(), LIVE_TICK_MS);
+  } catch (err) {
+    busy(false);
+    status("Microphone: " + (err.message || err));
+  }
+}
+
+async function stopMic() {
+  const r = recording;
+  recording = null;
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = 0; }
+  closeMic(r);
+  $("mic").textContent = "● Record";
+  $("mic").classList.remove("on");
+
+  const waitStart = performance.now();
+  while (liveInFlight && performance.now() - waitStart < 3000) {
+    await new Promise(res => setTimeout(res, 25));
   }
 
-  async function stopRecording() {
-    isRecording = false;
-    cancelAnimationFrame(recRaf);
-    if (liveTimer) { clearInterval(liveTimer); liveTimer = 0; }
-    recordBtn.classList.remove("recording");
-    recordBtnLabel.textContent = liveStreamEnabled ? "Start Live Mic" : "Start Recording";
-    if (processor) { processor.disconnect(); processor = null; }
-    if (analyser) { analyser.disconnect(); analyser = null; }
-    if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
-    if (audioCtx) { await audioCtx.close(); audioCtx = null; }
-    drawIdleWave();
-
-    try {
-      if (pcm16kTotal === 0) throw new Error("No microphone audio captured");
-      const fullSamples = slicePcm16k(0, pcm16kTotal);
-      const fullWav = encodeWav16kMono(fullSamples);
-      showAudioPreview(new Blob([fullWav], { type: "audio/wav" }), liveStreamEnabled ? "Live mic recording" : "Mic recording");
-
-      if (!liveStreamEnabled) {
-        await submitWavBytes(fullWav, "Microphone");
-        return;
-      }
-
-      // Wait briefly for any in-flight live tick to finish, then flush uncommitted audio once.
-      setStatus("busy", "Finalizing live transcript...");
-      const waitStart = performance.now();
-      while (liveInFlight && performance.now() - waitStart < 3000) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-
-      const lang = langSelect.value || "auto";
-      const mode = currentMode;
-      const tailLen = pcm16kTotal - segStartSample;
-      let finalMetrics = liveLastMetrics;
-      if (segHasSpeech && tailLen >= Math.floor(TARGET_SR * 0.15)) {
-        const tailWav = encodeWav16kMono(slicePcm16k(segStartSample, pcm16kTotal));
-        const data = await postWav(tailWav, lang, mode, false);
-        finalMetrics = data;
-        if ((data.text || "").trim()) committedParts.push(data.text.trim());
-      } else if (livePartialText.trim()) {
-        committedParts.push(livePartialText.trim());
-      }
-      livePartialText = "";
-
-      const finalText = joinTexts(committedParts, lang);
-      const finalRes = {
-        ok: true,
-        text: finalText,
-        lang: (finalMetrics && finalMetrics.lang) || lang,
-        mode: (finalMetrics && finalMetrics.mode) || mode,
-        audio_s: pcm16kTotal / TARGET_SR,
-        latency_ms: finalMetrics ? finalMetrics.latency_ms : 0,
-        rtfx: finalMetrics ? finalMetrics.rtfx : 0,
-        model: (finalMetrics && finalMetrics.model) || modelSelect.value,
-      };
-      renderResult(finalRes, "Live Microphone");
-      if (finalText) pushHistory(finalRes, "Live Microphone");
-      setStatus("ready", `Ready · ${finalRes.model || modelSelect.value}`);
-    } catch (err) {
-      renderError(err.message || String(err), "Microphone");
-      setStatus("error", "Audio encode error");
+  const lang = $("lang").value || "auto";
+  const mode = $("mode").value || "verbatim";
+  const tailLen = recTotal - segStart;
+  let lastData = null;
+  try {
+    if (segHasSpeech && tailLen >= Math.floor(TARGET_SR * 0.15)) {
+      status("Finalizing…");
+      lastData = await postWav(encodeWav16k(slicePcm(segStart, recTotal)), lang, mode, false);
+      if ((lastData.text || "").trim()) paras[paras.length - 1].push(lastData.text.trim());
+    } else if (liveTail.trim()) {
+      paras[paras.length - 1].push(liveTail.trim());
     }
+    liveTail = "";
+    show();
+    if (recTotal > 0) {
+      const fullBlob = new Blob([encodeWav16k(slicePcm(0, recTotal))], { type: "audio/wav" });
+      if (playerUrl) URL.revokeObjectURL(playerUrl);
+      playerUrl = URL.createObjectURL(fullBlob);
+      const pl = $("player");
+      pl.src = playerUrl;
+      pl.style.display = "block";
+      pl.style.height = "54px";
+      pl.style.background = "transparent";
+      $("save").hidden = false;
+    }
+    status(lastData
+      ? `Stopped (${(recTotal / TARGET_SR).toFixed(1)} s · ${lastData.latency_ms.toFixed(0)} ms, ${lastData.rtfx.toFixed(1)}× RT).`
+      : "Stopped.");
+  } catch (err) {
+    status("Error: " + (err.message || err));
+  } finally {
+    busy(false);
+  }
+}
+
+$("mic").onclick = () => { if (recording) stopMic(); else startMic(); };
+
+$("save").onclick = () => {
+  if (!recTotal) return;
+  const a = document.createElement("a");
+  const d = new Date();
+  const url = URL.createObjectURL(new Blob([encodeWav16k(slicePcm(0, recTotal))], { type: "audio/wav" }));
+  a.href = url;
+  a.download = `cohere-transcribe-${d.toISOString().slice(0, 19).replace(/[T:]/g, "-")}.wav`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+async function transcribeWavBytes(wavBytes, label, langOverride, previewBlobOrUrl, isVideo) {
+  if (!ready) return;
+  if (recording) await stopMic();
+  clearText();
+  $("save").hidden = true;
+  const pl = $("player");
+  if (previewBlobOrUrl) {
+    if (typeof previewBlobOrUrl === "string") {
+      pl.src = previewBlobOrUrl;
+    } else {
+      if (playerUrl) URL.revokeObjectURL(playerUrl);
+      playerUrl = URL.createObjectURL(previewBlobOrUrl);
+      pl.src = playerUrl;
+    }
+    pl.style.display = "block";
+    pl.style.height = isVideo ? "" : "54px";
+    pl.style.background = isVideo ? "#000" : "transparent";
+  }
+  busy(true);
+  try {
+    const lang = langOverride || $("lang").value || "auto";
+    const mode = $("mode").value || "verbatim";
+    status(`Transcribing ${label}…`);
+    const data = await postWav(wavBytes, lang, mode, false);
+    if ((data.text || "").trim()) paras[0].push(data.text.trim());
+    liveTail = "";
+    show();
+    status(`Done (${label}, ${data.audio_s.toFixed(1)} s): ${data.latency_ms.toFixed(0)} ms (${data.rtfx.toFixed(1)}× faster than real time).`);
+  } catch (err) {
+    status("Error: " + (err.message || err));
+  } finally {
+    busy(false);
+  }
+}
+
+async function transcribeFile(f) {
+  if (!ready || !f) return;
+  if (recording) await stopMic();
+  busy(true);
+  status(`Decoding ${f.name}…`);
+  try {
+    const tmp = new AudioContext();
+    let dec;
+    try { dec = await tmp.decodeAudioData(await f.arrayBuffer()); } finally { await tmp.close(); }
+    const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(dec.duration * TARGET_SR)), TARGET_SR);
+    const s = off.createBufferSource(); s.buffer = dec; s.connect(off.destination); s.start();
+    const x = (await off.startRendering()).getChannelData(0);
+    busy(false);
+    await transcribeWavBytes(encodeWav16k(x), f.name, null, f, f.type.startsWith("video"));
+  } catch (err) {
+    busy(false);
+    status("Could not decode the file: " + (err.message || err));
+  }
+}
+
+$("file").onchange = () => {
+  if ($("file").files[0]) {
+    transcribeFile($("file").files[0]);
+    $("file").value = "";
+  }
+};
+document.addEventListener("dragover", ev => { ev.preventDefault(); document.body.classList.add("dragover"); });
+document.addEventListener("dragleave", ev => { if (!ev.relatedTarget) document.body.classList.remove("dragover"); });
+document.addEventListener("drop", ev => {
+  ev.preventDefault();
+  document.body.classList.remove("dragover");
+  if (ev.dataTransfer.files[0]) transcribeFile(ev.dataTransfer.files[0]);
+});
+
+$("clear").onclick = () => { clearText(); status("Cleared."); };
+$("copy").onclick = async () => {
+  const txt = currentText();
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    $("copy").textContent = "Copied";
+    setTimeout(() => { $("copy").textContent = "Copy"; }, 1200);
+  } catch {
+    status("Copy failed.");
+  }
+};
+
+$("model").onchange = async () => {
+  const chosen = $("model").value;
+  if (!chosen) return;
+  busy(true);
+  status(`Loading ${chosen}…`);
+  try {
+    const r = await fetch("/api/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: chosen }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    status(`Ready (${d.model}, ${d.model_size_mb.toFixed(0)} MB).`);
+  } catch (err) {
+    status("Model switch failed: " + (err.message || err));
+  } finally {
+    busy(false);
+  }
+};
+
+// Expose hook for automated browser testing of live streaming state machine without hardware mic
+window.__ctbLiveTest = {
+  begin: () => {
+    recChunks = []; recTotal = 0; segStart = 0; segHasSpeech = false;
+    segLastSpeechMs = 0; noiseFloor = 0.0004; lastSentSample = 0; liveTail = ""; liveInFlight = false;
+    newPara();
+    recording = { test: true };
+    $("mic").textContent = "■ Stop";
+    $("mic").classList.add("on");
+    status("Listening…");
+  },
+  feed: (samples, nowMs) => feedPcm16k(samples, nowMs),
+  tick: (nowMs) => liveTick(nowMs),
+  stop: () => stopMic(),
+  state: () => ({
+    frozen: frozenEl.textContent,
+    tail: tailEl.textContent,
+    full: currentText(),
+    paras: paras.map(p => [...p]),
+    status: $("status").textContent,
+  }),
+};
+
+async function boot() {
+  const r = await fetch("/api/info");
+  const info = await r.json();
+  $("model").innerHTML = (info.available_models || []).map(m => {
+    const short = m.quant ? `${m.quant} (${Math.round(m.size_mb)} MB)` : m.name;
+    return `<option value="${esc(m.name)}"${m.name === info.model ? " selected" : ""}>${esc(short)}</option>`;
+  }).join("") || '<option value="">No models</option>';
+  $("lang").innerHTML = (info.languages || []).map(l =>
+    `<option value="${esc(l.code)}">${esc(l.code === "auto" ? "Auto-detect" : l.name)}</option>`
+  ).join("");
+
+  if (info.ready) {
+    ready = true;
+    ["mic", "model", "lang", "mode", "file", "clear"].forEach(id => $(id).disabled = false);
+    status(`Ready (${info.model}, ${info.model_size_mb.toFixed(0)} MB). Click Record or drop an audio/video file.`);
+  } else {
+    status(info.last_error || "Engine not ready.");
   }
 
-  recordBtn.addEventListener("click", () => {
-    if (isRecording) stopRecording();
-    else startRecording();
-  });
-
-  // Upload & drag-drop
-  async function handleFile(file) {
-    if (!file) return;
-    setStatus("busy", `Decoding ${file.name}...`);
-    try {
-      const wavBytes = await decodeFileToWav16k(file);
-      showAudioPreview(new Blob([wavBytes], { type: "audio/wav" }), file.name);
-      await submitWavBytes(wavBytes, file.name);
-    } catch (err) {
-      renderError(`Could not decode ${file.name}: ${err.message || err}`, file.name);
-      setStatus("error", "Decode failed");
-    }
-  }
-
-  dropzone.addEventListener("click", () => fileInput.click());
-  dropzone.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
-  });
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files && fileInput.files[0]) {
-      handleFile(fileInput.files[0]);
-      fileInput.value = "";
-    }
-  });
-  dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
-  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-  dropzone.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dropzone.classList.remove("dragover");
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleFile(e.dataTransfer.files[0]);
-    }
-  });
-
-  // Copy button
-  copyBtn.addEventListener("click", async () => {
-    if (!lastTranscript) return;
-    try {
-      await navigator.clipboard.writeText(lastTranscript);
-      copyBtn.textContent = "Copied!";
-      setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-    } catch {
-      copyBtn.textContent = "Copy failed";
-      setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
-    }
-  });
-
-  // Model switching
-  modelSelect.addEventListener("change", async () => {
-    const chosen = modelSelect.value;
-    if (!chosen) return;
-    setStatus("busy", `Loading ${chosen}...`);
-    try {
-      const resp = await fetch("/api/switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: chosen }),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      setStatus("ready", `Ready · ${data.model} (${data.model_size_mb.toFixed(1)} MB)`);
-    } catch (err) {
-      renderError("Model switch failed: " + (err.message || err), chosen);
-      setStatus("error", "Model switch failed");
-    }
-  });
-
-  // Initial load
-  async function loadInfo() {
-    try {
-      const resp = await fetch("/api/info");
-      const info = await resp.json();
-      modelSelect.innerHTML = "";
-      if (info.available_models && info.available_models.length) {
-        for (const m of info.available_models) {
-          const opt = document.createElement("option");
-          opt.value = m.name;
-          opt.textContent = m.label;
-          if (m.name === info.model) opt.selected = true;
-          modelSelect.appendChild(opt);
-        }
-      } else {
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.textContent = "No .ctb models found in models/";
-        modelSelect.appendChild(opt);
-      }
-
-      langSelect.innerHTML = "";
-      for (const l of info.languages || []) {
-        const opt = document.createElement("option");
-        opt.value = l.code;
-        opt.textContent = l.code === "auto" ? l.name : `${l.name} (${l.code})`;
-        langSelect.appendChild(opt);
-      }
-
-      if (info.ready) {
-        setStatus("ready", `Ready · ${info.model} (${info.model_size_mb.toFixed(1)} MB)`);
-      } else {
-        setStatus("error", info.last_error || "Engine not ready");
-      }
-    } catch (err) {
-      setStatus("error", "Server unreachable");
-    }
-  }
-
-  async function loadSamples() {
-    try {
-      const resp = await fetch("/api/samples");
-      const data = await resp.json();
-      const clips = data.samples || [];
-      samplesCount.textContent = `${clips.length} clips`;
-      samplesBar.innerHTML = "";
-      if (!clips.length) {
-        samplesBar.innerHTML = '<span class="empty-note">No WAV files found in tests/audio/.</span>';
-        return;
-      }
+  try {
+    const sr = await fetch("/api/samples");
+    const sd = await sr.json();
+    const clips = sd.samples || [];
+    if (clips.length) {
+      const bar = $("samples");
+      bar.hidden = false;
+      bar.innerHTML = "<span>Samples:</span>";
       for (const clip of clips) {
-        const chip = document.createElement("div");
-        chip.className = "sample-chip";
-
-        const runBtn = document.createElement("button");
-        runBtn.type = "button";
-        runBtn.className = "sample-btn";
-        runBtn.title = `Transcribe ${clip.name}`;
-        runBtn.innerHTML = `<span class="lang-tag">${clip.lang}</span><span>${clip.name.replace(/\.wav$/i, "")}</span><span class="empty-note">${clip.duration_s.toFixed(1)}s</span>`;
-        runBtn.addEventListener("click", async () => {
-          showAudioPreview(clip.url, clip.name);
-          if (langSelect.value !== "auto") {
-            langSelect.value = clip.lang;
-          }
-          const respWav = await fetch(clip.url);
-          const buf = await respWav.arrayBuffer();
-          await submitWavBytes(new Uint8Array(buf), clip.name, langSelect.value === "auto" ? "auto" : clip.lang);
-        });
-
-        const playBtn = document.createElement("button");
-        playBtn.type = "button";
-        playBtn.className = "play-btn";
-        playBtn.title = `Play ${clip.name}`;
-        playBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
-        playBtn.addEventListener("click", () => {
-          showAudioPreview(clip.url, clip.name);
-          audioPlayer.play().catch(() => {});
-        });
-
-        chip.appendChild(runBtn);
-        chip.appendChild(playBtn);
-        samplesBar.appendChild(chip);
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = `${clip.lang} · ${clip.duration_s.toFixed(0)}s`;
+        b.title = clip.name;
+        b.onclick = async () => {
+          const wr = await fetch(clip.url);
+          const buf = await wr.arrayBuffer();
+          const useLang = $("lang").value === "auto" ? "auto" : clip.lang;
+          await transcribeWavBytes(new Uint8Array(buf), clip.name, useLang, clip.url, false);
+        };
+        bar.appendChild(b);
       }
-    } catch {
-      samplesCount.textContent = "Unavailable";
     }
-  }
+  } catch {}
+}
 
-  loadInfo();
-  loadSamples();
-})();
+boot().catch(err => status("Failed to start: " + (err.message || err)));
 </script>
 </body>
 </html>
