@@ -82,7 +82,7 @@ ffmpeg -i talk.mp3 -ar 16000 -ac 1 -c:a pcm_s16le talk.wav
 
 ## Local browser demo
 
-Try it directly in your browser with microphone recording, drag-and-drop file upload (WAV, MP3, M4A, OGG, WebM, FLAC decoded via Web Audio API), built-in sample clips, live RTFx metrics, and hot switching between FP16 and Q4_64 models:
+Try it directly in your browser with **live streaming microphone transcription** (streams every ~350 ms on Apple Metal and commits phrases automatically on pauses, plus batch record mode), drag-and-drop file upload (WAV, MP3, M4A, OGG, WebM, FLAC decoded via Web Audio API), built-in sample clips, live RTFx metrics, and hot switching between FP16 and Q4_64 models:
 
 ```sh
 python3 demo/server.py

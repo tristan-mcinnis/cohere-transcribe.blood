@@ -509,6 +509,78 @@
     color: var(--text-dim);
     font-size: 12px;
   }
+
+  .live-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #fda4af;
+    background: rgba(220, 31, 58, 0.16);
+    border: 1px solid rgba(220, 31, 58, 0.45);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .live-badge .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 1.1s infinite;
+  }
+
+  .transcript-committed { color: var(--text); }
+
+  .transcript-partial {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .transcript-cursor {
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    background: var(--accent);
+    margin-left: 3px;
+    vertical-align: -0.15em;
+    animation: blink 0.9s steps(2, start) infinite;
+  }
+
+  @keyframes blink {
+    to { opacity: 0; }
+  }
+
+  .mini-segmented {
+    display: inline-flex;
+    height: 26px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .mini-segmented button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--sans);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .mini-segmented button.active {
+    background: var(--accent);
+    color: #fff;
+  }
 </style>
 </head>
 <body>
@@ -554,15 +626,21 @@
   <section class="input-grid">
     <div class="card mic-box" style="margin-bottom:0">
       <div class="card-title">
-        <span>Record from Microphone</span>
-        <span class="timer" id="recTimer">00:00.0</span>
+        <span>Microphone</span>
+        <div style="display:flex;align-items:center;gap:10px">
+          <div class="mini-segmented" role="group" aria-label="Mic streaming mode">
+            <button type="button" id="micLiveBtn" class="active" title="Transcribe continuously every ~350 ms as you speak">Live</button>
+            <button type="button" id="micBatchBtn" title="Record first, then transcribe on stop">Batch</button>
+          </div>
+          <span class="timer" id="recTimer">00:00.0</span>
+        </div>
       </div>
       <div class="mic-controls">
         <button type="button" class="btn-record" id="recordBtn">
           <span class="rec-dot"></span>
-          <span id="recordBtnLabel">Start Recording</span>
+          <span id="recordBtnLabel">Start Live Mic</span>
         </button>
-        <span class="empty-note" id="micHint">Resamples to 16 kHz mono WAV in browser</span>
+        <span class="empty-note" id="micHint">Streams every ~350 ms on Apple Metal, commits on pauses</span>
       </div>
       <canvas id="waveform" width="440" height="76"></canvas>
     </div>
@@ -599,8 +677,9 @@
 
   <section class="card">
     <div class="output-header">
-      <div class="card-title" style="margin:0">
+      <div class="card-title" style="margin:0;display:flex;align-items:center;gap:8px">
         <span>Transcript</span>
+        <span class="live-badge" id="liveBadge" style="display:none"><span class="live-dot"></span>Live</span>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <span class="empty-note" id="sourceLabel"></span>
@@ -642,14 +721,34 @@
 <script>
 (() => {
   const TARGET_SR = 16000;
+  const LIVE_TICK_MS = 350;
+  const LIVE_MIN_AUDIO_SAMPLES = Math.floor(TARGET_SR * 0.35); // 0.35 s
+  const LIVE_MIN_NEW_SAMPLES = Math.floor(TARGET_SR * 0.25);   // 0.25 s
+  const LIVE_SILENCE_RMS = 0.011;
+  const LIVE_PAUSE_COMMIT_MS = 850;
+  const LIVE_SOFT_CAP_SAMPLES = TARGET_SR * 22;
+  const LIVE_HARD_CAP_SAMPLES = TARGET_SR * 26;
+
   let currentMode = "verbatim";
+  let liveStreamEnabled = true;
   let isRecording = false;
   let mediaStream = null;
   let audioCtx = null;
   let analyser = null;
   let processor = null;
-  let recordedChunks = [];
   let recordSampleRate = 48000;
+  let resamplePhase = 0;
+  let pcm16kChunks = [];
+  let pcm16kTotal = 0;
+  let segStartSample = 0;
+  let segHasSpeech = false;
+  let segLastSpeechMs = 0;
+  let lastSentSample = 0;
+  let committedParts = [];
+  let livePartialText = "";
+  let liveInFlight = false;
+  let liveTimer = 0;
+  let liveLastMetrics = null;
   let recStartMs = 0;
   let recRaf = 0;
   let lastTranscript = "";
@@ -663,6 +762,9 @@
   const langSelect = $("langSelect");
   const modeVerbatim = $("modeVerbatim");
   const modeClean = $("modeClean");
+  const micLiveBtn = $("micLiveBtn");
+  const micBatchBtn = $("micBatchBtn");
+  const micHint = $("micHint");
   const recordBtn = $("recordBtn");
   const recordBtnLabel = $("recordBtnLabel");
   const recTimer = $("recTimer");
@@ -676,6 +778,7 @@
   const playerLabel = $("playerLabel");
   const audioPlayer = $("audioPlayer");
   const transcriptBox = $("transcriptBox");
+  const liveBadge = $("liveBadge");
   const sourceLabel = $("sourceLabel");
   const copyBtn = $("copyBtn");
   const metricLatency = $("metricLatency");
@@ -696,8 +799,21 @@
     modeClean.classList.toggle("active", mode === "clean");
   }
 
+  function setMicLiveMode(live) {
+    if (isRecording) return;
+    liveStreamEnabled = live;
+    micLiveBtn.classList.toggle("active", live);
+    micBatchBtn.classList.toggle("active", !live);
+    recordBtnLabel.textContent = live ? "Start Live Mic" : "Start Recording";
+    micHint.textContent = live
+      ? "Streams every ~350 ms on Apple Metal, commits on pauses"
+      : "Records full clip, then transcribes on stop";
+  }
+
   modeVerbatim.addEventListener("click", () => setMode("verbatim"));
   modeClean.addEventListener("click", () => setMode("clean"));
+  micLiveBtn.addEventListener("click", () => setMicLiveMode(true));
+  micBatchBtn.addEventListener("click", () => setMicLiveMode(false));
 
   function drawIdleWave() {
     const w = waveCanvas.width;
@@ -761,25 +877,139 @@
     return encodeWav16kMono(rendered.getChannelData(0));
   }
 
-  async function resampleFloat32ToWav16k(chunks, srcRate) {
-    let totalLen = 0;
-    for (const c of chunks) totalLen += c.length;
-    if (totalLen === 0) throw new Error("No microphone audio captured");
-    const merged = new Float32Array(totalLen);
-    let pos = 0;
-    for (const c of chunks) {
-      merged.set(c, pos);
-      pos += c.length;
+  function downsampleLinear(input, srcRate) {
+    if (srcRate === TARGET_SR) return new Float32Array(input);
+    const ratio = srcRate / TARGET_SR;
+    const estLen = Math.ceil((input.length - resamplePhase) / ratio);
+    if (estLen <= 0) {
+      resamplePhase -= input.length;
+      return new Float32Array(0);
     }
-    if (srcRate === TARGET_SR) return encodeWav16kMono(merged);
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    try {
-      const buf = ctx.createBuffer(1, merged.length, srcRate);
-      buf.copyToChannel(merged, 0);
-      return await resampleBufferToWav16k(buf);
-    } finally {
-      await ctx.close();
+    const out = new Float32Array(estLen);
+    let idx = 0;
+    let pos = resamplePhase;
+    while (pos < input.length && idx < out.length) {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const s0 = input[i0];
+      const s1 = i0 + 1 < input.length ? input[i0 + 1] : s0;
+      out[idx++] = s0 + (s1 - s0) * frac;
+      pos += ratio;
     }
+    resamplePhase = pos - input.length;
+    return idx === out.length ? out : out.subarray(0, idx);
+  }
+
+  function slicePcm16k(startSample, endSample) {
+    const start = Math.max(0, startSample);
+    const end = Math.min(pcm16kTotal, endSample);
+    const len = end - start;
+    if (len <= 0) return new Float32Array(0);
+    const out = new Float32Array(len);
+    let cursor = 0;
+    let outPos = 0;
+    for (const chunk of pcm16kChunks) {
+      const cEnd = cursor + chunk.length;
+      if (cEnd > start && cursor < end) {
+        const s = Math.max(0, start - cursor);
+        const e = Math.min(chunk.length, end - cursor);
+        out.set(chunk.subarray(s, e), outPos);
+        outPos += e - s;
+      }
+      cursor = cEnd;
+      if (cursor >= end) break;
+    }
+    return out;
+  }
+
+  function computeRms(samples) {
+    if (!samples.length) return 0;
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+    return Math.sqrt(sum / samples.length);
+  }
+
+  function isCjkJoin(parts, lang) {
+    if (lang === "zh" || lang === "ja") return true;
+    const joined = parts.join("");
+    let cjk = 0, letters = 0;
+    for (const ch of joined) {
+      const cp = ch.codePointAt(0);
+      if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
+        cjk++;
+        letters++;
+      } else if (/[A-Za-z\u00C0-\u024F]/.test(ch)) {
+        letters++;
+      }
+    }
+    return letters > 0 && cjk * 2 > letters;
+  }
+
+  function joinTexts(parts, lang) {
+    const clean = parts.map((s) => (s || "").trim()).filter(Boolean);
+    if (!clean.length) return "";
+    return clean.join(isCjkJoin(clean, lang) ? "" : " ");
+  }
+
+  function renderLiveTranscript(isLiveActive) {
+    const lang = langSelect.value || "auto";
+    const committed = joinTexts(committedParts, lang);
+    const partial = (livePartialText || "").trim();
+    const combined = joinTexts([committed, partial], lang);
+    lastTranscript = combined;
+    liveBadge.style.display = isLiveActive ? "inline-flex" : "none";
+
+    transcriptBox.className = "transcript-box" + (!combined && !isLiveActive ? " empty" : "");
+    transcriptBox.innerHTML = "";
+    if (!combined) {
+      if (isLiveActive) {
+        const span = document.createElement("span");
+        span.className = "transcript-partial";
+        span.textContent = "Listening...";
+        transcriptBox.appendChild(span);
+        const cur = document.createElement("span");
+        cur.className = "transcript-cursor";
+        transcriptBox.appendChild(cur);
+      } else {
+        transcriptBox.textContent = "(empty transcript)";
+      }
+      return;
+    }
+    if (committed) {
+      const cSpan = document.createElement("span");
+      cSpan.className = "transcript-committed";
+      cSpan.textContent = committed;
+      transcriptBox.appendChild(cSpan);
+    }
+    if (partial) {
+      if (committed) {
+        const sep = isCjkJoin([committed, partial], lang) ? "" : " ";
+        if (sep) transcriptBox.appendChild(document.createTextNode(sep));
+      }
+      const pSpan = document.createElement("span");
+      pSpan.className = "transcript-partial";
+      pSpan.textContent = partial;
+      transcriptBox.appendChild(pSpan);
+    }
+    if (isLiveActive) {
+      const cur = document.createElement("span");
+      cur.className = "transcript-cursor";
+      transcriptBox.appendChild(cur);
+    }
+  }
+
+  async function postWav(wavBytes, lang, mode, isLiveTick) {
+    const url = `/api/transcribe?lang=${encodeURIComponent(lang)}&mode=${encodeURIComponent(mode)}${isLiveTick ? "&live=1" : ""}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: wavBytes,
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    return data;
   }
 
   async function decodeFileToWav16k(file) {
@@ -809,6 +1039,7 @@
   }
 
   function renderResult(res, label) {
+    liveBadge.style.display = "none";
     lastTranscript = res.text || "";
     transcriptBox.className = "transcript-box" + (lastTranscript ? "" : " empty");
     transcriptBox.textContent = lastTranscript || "(empty transcript)";
@@ -820,6 +1051,7 @@
   }
 
   function renderError(msg, label) {
+    liveBadge.style.display = "none";
     lastTranscript = "";
     transcriptBox.className = "transcript-box error";
     transcriptBox.textContent = "Error: " + msg;
@@ -889,6 +1121,54 @@
     }
   }
 
+  async function liveStreamingTick() {
+    if (!isRecording || !liveStreamEnabled || liveInFlight) return;
+    const endSample = pcm16kTotal;
+    const segLen = endSample - segStartSample;
+    if (!segHasSpeech || segLen < LIVE_MIN_AUDIO_SAMPLES) return;
+
+    const now = performance.now();
+    const silenceMs = now - segLastSpeechMs;
+    const shouldCommit =
+      silenceMs >= LIVE_PAUSE_COMMIT_MS ||
+      (segLen >= LIVE_SOFT_CAP_SAMPLES && silenceMs >= 300) ||
+      segLen >= LIVE_HARD_CAP_SAMPLES;
+
+    if (!shouldCommit && endSample - lastSentSample < LIVE_MIN_NEW_SAMPLES) return;
+
+    liveInFlight = true;
+    const lang = langSelect.value || "auto";
+    const mode = currentMode;
+    try {
+      const slice = slicePcm16k(segStartSample, endSample);
+      if (slice.length < LIVE_MIN_AUDIO_SAMPLES) return;
+      const wavBytes = encodeWav16kMono(slice);
+      lastSentSample = endSample;
+      const data = await postWav(wavBytes, lang, mode, true);
+      liveLastMetrics = data;
+      metricLatency.textContent = data.latency_ms.toFixed(1) + " ms";
+      metricAudio.textContent = (pcm16kTotal / TARGET_SR).toFixed(2) + " s";
+      metricRtfx.textContent = data.rtfx.toFixed(1) + "x RT";
+      metricConfig.textContent = `${data.lang} · ${data.mode} · live`;
+      sourceLabel.textContent = "Live Microphone";
+
+      if (shouldCommit) {
+        if ((data.text || "").trim()) committedParts.push(data.text.trim());
+        livePartialText = "";
+        segStartSample = endSample;
+        segHasSpeech = false;
+        lastSentSample = endSample;
+      } else {
+        livePartialText = data.text || "";
+      }
+      renderLiveTranscript(isRecording);
+    } catch (err) {
+      if (isRecording) setStatus("error", "Live error: " + (err.message || err));
+    } finally {
+      liveInFlight = false;
+    }
+  }
+
   // Microphone recording
   function drawLiveWave() {
     if (!isRecording || !analyser) return;
@@ -897,8 +1177,9 @@
     const w = waveCanvas.width;
     const h = waveCanvas.height;
     waveCtx.clearRect(0, 0, w, h);
-    waveCtx.strokeStyle = "#dc1f3a";
-    waveCtx.lineWidth = 2;
+    const speaking = performance.now() - segLastSpeechMs < 400 && segHasSpeech;
+    waveCtx.strokeStyle = speaking ? "#dc1f3a" : "#475569";
+    waveCtx.lineWidth = speaking ? 2.2 : 1.5;
     waveCtx.beginPath();
     const slice = w / buf.length;
     for (let i = 0; i < buf.length; i++) {
@@ -917,14 +1198,32 @@
       mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       recordSampleRate = audioCtx.sampleRate;
+      resamplePhase = 0;
+      pcm16kChunks = [];
+      pcm16kTotal = 0;
+      segStartSample = 0;
+      segHasSpeech = false;
+      segLastSpeechMs = 0;
+      lastSentSample = 0;
+      committedParts = [];
+      livePartialText = "";
+      liveInFlight = false;
+      liveLastMetrics = null;
+
       const source = audioCtx.createMediaStreamSource(mediaStream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 1024;
-      processor = audioCtx.createScriptProcessor(4096, 1, 1);
-      recordedChunks = [];
+      processor = audioCtx.createScriptProcessor(2048, 1, 1);
       processor.onaudioprocess = (ev) => {
         if (!isRecording) return;
-        recordedChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        const down = downsampleLinear(ev.inputBuffer.getChannelData(0), recordSampleRate);
+        if (!down.length) return;
+        pcm16kChunks.push(down);
+        pcm16kTotal += down.length;
+        if (computeRms(down) >= LIVE_SILENCE_RMS) {
+          segHasSpeech = true;
+          segLastSpeechMs = performance.now();
+        }
       };
       source.connect(analyser);
       analyser.connect(processor);
@@ -932,8 +1231,15 @@
       isRecording = true;
       recStartMs = performance.now();
       recordBtn.classList.add("recording");
-      recordBtnLabel.textContent = "Stop & Transcribe";
-      setStatus("busy", "Recording microphone...");
+      recordBtnLabel.textContent = liveStreamEnabled ? "Stop Live Mic" : "Stop & Transcribe";
+      if (liveStreamEnabled) {
+        setStatus("busy", "Live transcribing on Apple Metal...");
+        sourceLabel.textContent = "Live Microphone";
+        renderLiveTranscript(true);
+        liveTimer = setInterval(liveStreamingTick, LIVE_TICK_MS);
+      } else {
+        setStatus("busy", "Recording microphone...");
+      }
       drawLiveWave();
     } catch (err) {
       renderError("Microphone permission failed: " + (err.message || err), "Microphone");
@@ -944,8 +1250,9 @@
   async function stopRecording() {
     isRecording = false;
     cancelAnimationFrame(recRaf);
+    if (liveTimer) { clearInterval(liveTimer); liveTimer = 0; }
     recordBtn.classList.remove("recording");
-    recordBtnLabel.textContent = "Start Recording";
+    recordBtnLabel.textContent = liveStreamEnabled ? "Start Live Mic" : "Start Recording";
     if (processor) { processor.disconnect(); processor = null; }
     if (analyser) { analyser.disconnect(); analyser = null; }
     if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
@@ -953,10 +1260,51 @@
     drawIdleWave();
 
     try {
-      setStatus("busy", "Resampling to 16 kHz WAV...");
-      const wavBytes = await resampleFloat32ToWav16k(recordedChunks, recordSampleRate);
-      showAudioPreview(new Blob([wavBytes], { type: "audio/wav" }), "Mic recording");
-      await submitWavBytes(wavBytes, "Microphone");
+      if (pcm16kTotal === 0) throw new Error("No microphone audio captured");
+      const fullSamples = slicePcm16k(0, pcm16kTotal);
+      const fullWav = encodeWav16kMono(fullSamples);
+      showAudioPreview(new Blob([fullWav], { type: "audio/wav" }), liveStreamEnabled ? "Live mic recording" : "Mic recording");
+
+      if (!liveStreamEnabled) {
+        await submitWavBytes(fullWav, "Microphone");
+        return;
+      }
+
+      // Wait briefly for any in-flight live tick to finish, then flush uncommitted audio once.
+      setStatus("busy", "Finalizing live transcript...");
+      const waitStart = performance.now();
+      while (liveInFlight && performance.now() - waitStart < 3000) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const lang = langSelect.value || "auto";
+      const mode = currentMode;
+      const tailLen = pcm16kTotal - segStartSample;
+      let finalMetrics = liveLastMetrics;
+      if (segHasSpeech && tailLen >= Math.floor(TARGET_SR * 0.15)) {
+        const tailWav = encodeWav16kMono(slicePcm16k(segStartSample, pcm16kTotal));
+        const data = await postWav(tailWav, lang, mode, false);
+        finalMetrics = data;
+        if ((data.text || "").trim()) committedParts.push(data.text.trim());
+      } else if (livePartialText.trim()) {
+        committedParts.push(livePartialText.trim());
+      }
+      livePartialText = "";
+
+      const finalText = joinTexts(committedParts, lang);
+      const finalRes = {
+        ok: true,
+        text: finalText,
+        lang: (finalMetrics && finalMetrics.lang) || lang,
+        mode: (finalMetrics && finalMetrics.mode) || mode,
+        audio_s: pcm16kTotal / TARGET_SR,
+        latency_ms: finalMetrics ? finalMetrics.latency_ms : 0,
+        rtfx: finalMetrics ? finalMetrics.rtfx : 0,
+        model: (finalMetrics && finalMetrics.model) || modelSelect.value,
+      };
+      renderResult(finalRes, "Live Microphone");
+      if (finalText) pushHistory(finalRes, "Live Microphone");
+      setStatus("ready", `Ready · ${finalRes.model || modelSelect.value}`);
     } catch (err) {
       renderError(err.message || String(err), "Microphone");
       setStatus("error", "Audio encode error");

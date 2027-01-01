@@ -19,6 +19,7 @@ import collections
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -408,6 +409,8 @@ def make_handler(worker: ServeWorker) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:
             if getattr(self.server, "quiet", False):
                 return
+            if "live=1" in getattr(self, "path", ""):
+                return
             sys.stderr.write(f"[demo] {self.address_string()} - {fmt % args}\n")
 
         def _send_json(self, status: int, obj: Any) -> None:
@@ -672,6 +675,34 @@ def run_selftest(host: str, binary: Path, model: Path | None) -> int:
                 f"ok   POST /api/transcribe ({res['audio_s']}s audio in {res['latency_ms']:.1f} ms, "
                 f"{res['rtfx']}x RT): {text}"
             )
+
+            # 6. Simulate progressive live-streaming ticks (2s and 5s slices)
+            with wave.open(str(sample_wav), "rb") as wf:
+                sr = wf.getframerate()
+                raw_pcm = wf.readframes(wf.getnframes())
+            live_parts = []
+            for sec in (2.0, 5.0):
+                slice_pcm = raw_pcm[: int(sec * sr) * 2]
+                hdr = struct.pack(
+                    "<4sI4s4sIHHIIHH4sI",
+                    b"RIFF", 36 + len(slice_pcm), b"WAVE",
+                    b"fmt ", 16, 1, 1, sr, sr * 2, 2, 16,
+                    b"data", len(slice_pcm),
+                )
+                req_live = urllib.request.Request(
+                    f"{base}/api/transcribe?lang=en&mode=verbatim&live=1",
+                    data=hdr + slice_pcm,
+                    method="POST",
+                    headers={"Content-Type": "audio/wav"},
+                )
+                with urllib.request.urlopen(req_live, timeout=30) as r:
+                    assert r.status == 200
+                    d_live = json.loads(r.read().decode("utf-8"))
+                    assert d_live.get("ok") is True and d_live.get("text", "").strip()
+                    live_parts.append(
+                        f"{sec:.0f}s->{d_live['latency_ms']:.1f}ms:{d_live['text']!r}"
+                    )
+            print("ok   POST /api/transcribe?live=1 (" + " | ".join(live_parts) + ")")
         else:
             print(
                 f"skip POST /api/transcribe (binary_ok={binary.is_file()}, "
